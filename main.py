@@ -56,10 +56,16 @@ from assist_mode import (
 )
 from browser_bridge import (
     BROWSER_CONTROL_ENABLED,
+    adjust_actions_for_feedback,
     browser_actions_allowed,
+    burned_choices,
     debuggable_browser_window_ids,
+    entry_arguments,
+    feedback_state,
     look_at_browser,
+    question_key,
     run_actions,
+    wrong_choices_note,
 )
 from file_exchange import (
     FILE_EXCHANGE_ENABLED,
@@ -68,7 +74,14 @@ from file_exchange import (
     load_context_file,
     write_output_files,
 )
-from memory_store import MEMORY_ENABLED, load_memory, remember, split_guide_reply, visible_reply
+from memory_store import (
+    MAX_MEMORY_LINE_CHARS,
+    MEMORY_ENABLED,
+    load_memory,
+    remember,
+    split_guide_reply,
+    visible_reply,
+)
 from metrics import TurnTimer
 from config_loader import (
     load_question_patterns,
@@ -116,9 +129,23 @@ AUTO_ADVANCE_MAX = 40
 AUTO_STALL_MAX = 3
 CREDITS_POLL_MS = 120_000
 AUTO_ADVANCE_UTTERANCE = (
-    "Continue on the page. When a question is shown, answer it and submit it. "
-    "When answer feedback is shown, click Next Question. "
-    "When the last answer was marked incorrect, say so and do not click Next Question."
+    "Continue on the page. When a question is shown, answer it and press the page's "
+    "check or submit control (such as 'Check my work'). "
+    "When answer feedback shows the answer was correct, click the next control to move on. "
+    "When feedback shows the answer was incorrect, click Return to Question and pick a different answer."
+)
+_AUTO_STOP_RE = re.compile(
+    r"\b(stop|hang on|hold on|wait|pause|give me (a|one) (sec|second|moment)|"
+    r"one (sec|second|moment))\b",
+    re.IGNORECASE,
+)
+_AUTO_RESUME_RE = re.compile(
+    r"\b(go ahead|continue|resume|keep going|carry on|proceed|start again)\b",
+    re.IGNORECASE,
+)
+_AUTO_NEG_STOP_RE = re.compile(
+    r"\b(don't|do not|dont|never)\s+(stop|pause|wait)\b",
+    re.IGNORECASE,
 )
 
 # Rollback: set False to ignore the external trigger file.
@@ -339,6 +366,11 @@ class SpeechTranscriptionApp:
         self._auto_stall = 0
         self._auto_stall_key = ""
         self._auto_advance_on = False
+        self._auto_hold = False
+        self._awaiting_feedback = False
+        self._pending_choices = []
+        self._wrong_map = {}
+        self._last_action_note = ""
         self._dialogue = []
         self._dialogue_lock = threading.Lock()
         self._attached_blocks = []
@@ -1721,6 +1753,33 @@ class SpeechTranscriptionApp:
                 if _utterance_is_repetition(new_text):
                     self._guide_cursor = len(snapshot)
                     return
+                lowered_utterance = " ".join(new_text.casefold().split())
+                if _AUTO_RESUME_RE.search(
+                    lowered_utterance
+                ) or _AUTO_NEG_STOP_RE.search(lowered_utterance):
+                    self._auto_hold = False
+                elif _AUTO_STOP_RE.search(lowered_utterance):
+                    self._auto_hold = True
+                    self.root.after(
+                        0,
+                        lambda: self.update_ai_status(
+                            "Auto-advance paused. Say 'go ahead' or 'continue' to resume."
+                        ),
+                    )
+                if self._awaiting_feedback and self._auto_advance_on:
+                    # The agent asked and the user answered - keep the reply as
+                    # context for this and later questions, then continue.
+                    self._awaiting_feedback = False
+                    self._auto_hold = False
+                    try:
+                        remember(
+                            [
+                                "User answered the agent's question: "
+                                + new_text.strip()[:MAX_MEMORY_LINE_CHARS]
+                            ]
+                        )
+                    except OSError:
+                        pass
 
             current_time = time.time()
             if (
@@ -1901,6 +1960,16 @@ class SpeechTranscriptionApp:
             )
             if not send_image:
                 image = None
+            qkey = question_key(page_text)
+            wrong_known = list(self._wrong_map.get(qkey, []))
+            for burned in burned_choices(page_text):
+                if burned not in wrong_known:
+                    wrong_known.append(burned)
+            tried_note = wrong_choices_note(wrong_known)
+            if tried_note:
+                capture_note = f"{capture_note} {tried_note}"
+            if self._last_action_note:
+                capture_note = f"{capture_note} Results of your last actions: {self._last_action_note[:400]}"
 
             if not (OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available()):
                 self.root.after(
@@ -1930,7 +1999,7 @@ class SpeechTranscriptionApp:
                 capture_note,
                 image=image,
                 stream_callback=guide_stream,
-                history=history if same_page else "",
+                history=history,
                 memory="" if rapid else memory_text,
                 page_text=page_text,
                 attached="" if rapid else attached_text,
@@ -1964,35 +2033,53 @@ class SpeechTranscriptionApp:
                             for line in spoken.splitlines()
                             if line.strip()
                         ]
+            feedback = ""
+            if allow_actions and page is not None and page.attached:
+                feedback = feedback_state(page_text)
+            actions, self._pending_choices, wrong = adjust_actions_for_feedback(
+                feedback,
+                actions,
+                self._pending_choices,
+                wrong_known,
+            )
+            if wrong:
+                self._wrong_map[qkey] = wrong
+            else:
+                self._wrong_map.pop(qkey, None)
             if (
                 (auto or rapid)
                 and allow_actions
                 and page is not None
                 and page.attached
                 and actions
-                and not any(verb == "advance" for verb, _ in actions)
+                and feedback != "incorrect"
+                and not any(verb in ("advance", "click") for verb, _ in actions)
             ):
                 actions.append(("advance", ""))
-            if (auto or rapid) and allow_actions and page is not None and page.attached and not actions:
-                actions = [("advance", "")]
-            if (
-                allow_actions
-                and page is not None
-                and page.attached
-                and actions
-                and re.search(r"answer mode|your answer (correct|incorrect)", page_text[:800], re.I)
-            ):
-                # Feedback pages have nothing to select - drop entry verbs so a
-                # failed choose can't abort the Next Question advance.
-                actions = [
-                    (verb, arg)
-                    for verb, arg in actions
-                    if verb not in ("choose", "type", "match", "move")
-                ]
-                if not any(verb == "advance" for verb, _ in actions):
-                    actions.append(("advance", ""))
+            entries = entry_arguments(actions)
+            if entries and feedback != "incorrect":
+                self._pending_choices = entries
+            unsure = "not sure" in " ".join(spoken.casefold().split())
+            gave_up = not feedback and len(wrong) >= 3
+            if unsure or gave_up:
+                # Halt and ask instead of guessing or grinding. The reply is
+                # remembered when the user answers (see _awaiting_feedback).
+                self._auto_hold = True
+                self._awaiting_feedback = True
+                actions = []
+                if unsure:
+                    spoken = "I'm not sure about this one. What answer should I use?"
+                else:
+                    tried = "; ".join(wrong[:6]) or "several answers"
+                    spoken = (
+                        f"This one beat me - {tried} were marked incorrect. "
+                        "What should I answer, or say 'next' to move on."
+                    )
             normalized_spoken = " ".join(spoken.casefold().split())
-            if not auto and normalized_spoken and normalized_spoken == self._last_guide_spoken:
+            repeated_spoken = (
+                bool(normalized_spoken) and normalized_spoken == self._last_guide_spoken
+            )
+            if not auto and repeated_spoken:
                 self._guide_cursor = len(snapshot)
                 self.root.after(
                     0, lambda: self.update_ai_status("Same answer as the last turn. Suppressed.")
@@ -2000,7 +2087,9 @@ class SpeechTranscriptionApp:
                 return
             if normalized_spoken:
                 self._last_guide_spoken = normalized_spoken
-            log_session_line("Assistant", spoken)
+            announce_spoken = not (auto and repeated_spoken)
+            if announce_spoken:
+                log_session_line("Assistant", spoken)
             try:
                 remember(memories)
             except OSError as exc:
@@ -2029,6 +2118,16 @@ class SpeechTranscriptionApp:
                         action_note = f"{action_note} {page.status}"
                 verbs = "+".join(verb for verb, _ in actions)
                 timer.stop(f"{len(actions)} [{verbs}] {action_note[:100]}")
+            else:
+                action_note = ""
+            self._last_action_note = action_note
+            if actions or feedback:
+                verbs = "; ".join(f"{verb}: {arg}" for verb, arg in actions) or "(none)"
+                log_session_line(
+                    "Actions",
+                    f"feedback={feedback or 'none'} | {verbs}"
+                    + (f" -> {action_note}" if action_note else ""),
+                )
 
             with self._dialogue_lock:
                 self._dialogue.append((recent, spoken))
@@ -2043,6 +2142,7 @@ class SpeechTranscriptionApp:
             )
             if (
                 self._auto_advance_on
+                and not self._auto_hold
                 and allow_actions
                 and page is not None
                 and page.attached
@@ -2068,7 +2168,7 @@ class SpeechTranscriptionApp:
                 final_status = "Completed"
             self.root.after(0, lambda message=final_status: self.update_ai_status(message))
             speak_reply = speaks(settings)
-            if spoken:
+            if spoken and announce_spoken:
                 self.root.after(
                     0,
                     lambda content=spoken, speak_reply=speak_reply, block=guide_stream.block_id: self.show_ai_analysis(
@@ -2103,7 +2203,7 @@ class SpeechTranscriptionApp:
 
     def _auto_continue(self):
         """Fire the next hands-free turn while Auto-advance is still on."""
-        if not self._auto_advance_on:
+        if not self._auto_advance_on or self._auto_hold:
             return
         settings = self._current_assist()
         if not (

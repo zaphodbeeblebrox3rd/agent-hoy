@@ -12,8 +12,9 @@ ASSIST_MODES_ENABLED = True
 NON_IT_ENABLED = True
 # Rollback: set False to hide Rapid fire and keep the normal guide.
 RAPID_FIRE_ENABLED = True
-# Output budget for a rapid-fire reply. The answer and its choose lines fit.
-RAPID_FIRE_MAX_OUTPUT_TOKENS = 400
+# Output budget for a rapid-fire reply. Reasoning models (gpt-5*) spend part
+# of it on reasoning, so it needs headroom beyond the answer lines themselves.
+RAPID_FIRE_MAX_OUTPUT_TOKENS = 1600
 # A longer line is explanation and is dropped from a rapid-fire reply.
 RAPID_ANSWER_CHARS = 80
 # Rollback: set False to stop telling the guide how Live scroll already works.
@@ -170,12 +171,20 @@ def guide_instructions(
             text += (
                 " Then act on it: after the answer lines write a line that is exactly "
                 "ACTIONS: followed by one action per line. "
-                "choose takes the answer text - one choose per answer line. "
-                "For a drag-and-drop matching question, use match: the draggable item text, an arrow -> , and the target label - one match per pair. "
+                "choose takes the answer text exactly as the choice shows it - one choose per answer line. "
+                "For a multiple-select question (checkboxes, 'select all that apply'), emit one choose: line for EVERY correct option before verifying - a single selection there is incomplete. "
+                "When the choices are single letters, the letter is the answer text; otherwise give the choice's words, not its letter. "
+                "For a drag-and-drop matching question, use match: the draggable item text, an arrow -> , and the target label - one match per pair; when each drop zone describes what belongs there, quote its words after the arrow. "
                 "For an ordering question, use move: the item text, an arrow -> , and the item currently holding the position it should take - one move per line, top to bottom. "
-                "When there is more than one blank, write the sentence, a vertical bar, and the answer words in order. "
-                "After choosing, submit with the advance action - it clicks the submit or confidence control. "
-                "On an answer-feedback page, advance moves to the next question. "
+                "When a question has several blanks or dropdowns, each choose needs words from that blank's own sentence, a vertical bar, then the option - like choose: first vessel blood enters | aorta. "
+                "For a ranking question where each statement has its own dropdown of positions, anchor choose on that statement's own words - like choose: sa node fires atria contract | 2. "
+                "type takes the text to enter; when a question has several text blanks, give each type DIFFERENT words that come immediately before that specific blank - like type: deeper connective tissue layer called the | dermis. Reusing the same anchor words for two blanks writes both values into one field. When several blanks sit side by side with no words between them, use one unanchored choose with one word per blank in order - like choose: arrector pili. "
+                "When an action's result says it failed, change approach: give the missing anchor, or use the label the Buttons list actually shows. "
+                "After choosing, press the control the page gives to verify the answer - the Buttons list names what is available; use click: plus its exact label, or advance. "
+                "Then read the result: an option marked 'Incorrect' must not be picked again; on an incorrect result, click the control that goes back to the question (like 'Return to question') and choose a different answer. "
+                "On a multi-blank review page each filled answer shows Correct or Incorrect next to it - keep the Correct ones exactly as they are and only re-enter the Incorrect ones. "
+                "On a correct result, click or advance to the next or continue control. "
+                "Never press a whole-assignment Submit to check one answer. "
                 "When you are not sure, do not choose and do not click. "
                 "Never say ACTIONS out loud."
             )
@@ -218,7 +227,8 @@ def guide_instructions(
         )
     if memory:
         text += (
-            " If you learn a durable fact about this person or how they like to work, end with a MEMORY: section. "
+            " If you learn a durable fact about this person or how they like to work, "
+            "or they correct how a page should be operated, end with a MEMORY: section. "
             "Put one fact on each following line. Never say MEMORY out loud."
         )
     if browser_control:
@@ -229,10 +239,16 @@ def guide_instructions(
             "One action per line, using click, type, press, scroll, navigate, choose, match, or advance. "
             "click takes the visible label, type takes the text to put in the focused field, "
             "press takes the key, scroll takes up or down, and navigate takes an http or https address. "
-            "choose takes the answer text. When there is more than one blank, write the sentence, a vertical bar, and the answer words in order. "
-            "For a drag-and-drop matching question, use match: the draggable item text, an arrow -> , and the target label - one match per pair. "
+            "choose takes the answer text exactly as the choice shows it - the choice's words, or the letter when the choices are lettered. "
+            "When a question has several blanks or dropdowns, each choose needs words from that blank's own sentence, a vertical bar, then the option - like choose: first vessel blood enters | aorta. "
+            "For a drag-and-drop matching question, use match: the draggable item text, an arrow -> , and the target label - one match per pair; when each drop zone describes what belongs there, quote its words after the arrow. "
             "For an ordering question, use move: the item text, an arrow -> , and the item currently holding the position it should take - one move per line, top to bottom. "
-            "advance submits a chosen answer or moves past answer feedback to the next question. "
+            "advance presses the page's check or submit control for the current answer; on a feedback page it presses the next or continue control. "
+            "Both advance and click may take a button label - the Buttons list names exactly what the page offers, so use the label you see (like 'Check my work', 'Return to question', 'Next'). "
+            "When they describe a sequence - select an answer, check the work, then go to the next question - run it in that order. "
+            "An answer marked 'Incorrect' must not be picked again: click the control that goes back to the question, then choose a different answer. "
+            "On a multi-blank review page each filled answer shows Correct or Incorrect next to it - keep the Correct ones exactly as they are and only re-enter the Incorrect ones. "
+            "Never press a whole-assignment Submit to check one answer. "
             "Never say ACTIONS out loud."
         )
     else:

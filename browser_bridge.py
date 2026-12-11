@@ -221,9 +221,12 @@ def run_actions(websocket_url: str, actions: list[tuple[str, str]]) -> str:
     entered = False
     skip_entries = False
     entry_verbs = ("choose", "type", "match", "move")
+    # Verbs that can submit or confirm an answer. When nothing was entered they
+    # must not run - a submit on a blank answer marks the question wrong.
+    submit_verbs = ("advance", "click", "press")
     failures = ("not found", "refused", "choose is off", "not placed")
     for verb, argument in actions:
-        if skip_entries and verb in entry_verbs:
+        if skip_entries and verb in entry_verbs + submit_verbs:
             continue
         try:
             session = _pooled_session(websocket_url)
@@ -235,13 +238,172 @@ def run_actions(websocket_url: str, actions: list[tuple[str, str]]) -> str:
         if verb in entry_verbs:
             if note.casefold() in failures and not entered:
                 # Nothing was entered - refuse to run a submit on a blank answer.
-                notes.append("skipped remaining selections after a failed one")
+                notes.append("skipped remaining selections and submit after a failed one")
                 skip_entries = True
             elif note.casefold() not in failures and not note.startswith(
                 f"{verb} failed"
             ):
                 entered = True
     return "; ".join(note for note in notes if note)
+
+
+ENTRY_VERBS = ("choose", "type", "match", "move")
+# Failed check attempts on one question before giving up and moving on.
+ATTEMPT_LIMIT = 3
+
+
+def entry_arguments(actions: list[tuple[str, str]]) -> list[str]:
+    """The answer arguments a turn tried to enter, in order."""
+    return [arg for verb, arg in actions if verb in ENTRY_VERBS and arg]
+
+
+def question_key(page_text: str) -> str:
+    """Stable id for the current question so retries are tracked per question."""
+    head = " ".join((page_text or "").split())[:2000]
+    match = re.search(
+        r"item\s+(\d+)|question\s+(\d+)\s+of\s+\d+|(\d+)\s+of\s+\d+\s+total",
+        head,
+        re.IGNORECASE,
+    )
+    if match:
+        return "q" + next(g for g in match.groups() if g)
+    return head[:160]
+
+
+def adjust_actions_for_feedback(
+    feedback: str,
+    actions: list[tuple[str, str]],
+    last_choices: list[str],
+    wrong_choices: list[str],
+) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """Rewrite the action list for the page's answer-feedback state.
+
+    Returns (actions, last_choices, wrong_choices). wrong_choices holds the
+    answers already marked incorrect on the CURRENT question - the caller
+    keeps it keyed per question. On correct feedback the entry verbs are
+    dropped and advance is ensured. On incorrect feedback the tried answers
+    join wrong_choices and only the Return to Question click runs - entry
+    verbs on a feedback page would hit the wrong DOM. After ATTEMPT_LIMIT
+    failed checks the question is abandoned via the next control.
+    """
+    actions = list(actions)
+    last_choices = list(last_choices)
+    wrong_choices = list(wrong_choices)
+    if not feedback and len(wrong_choices) >= ATTEMPT_LIMIT:
+        return [("advance", "next")], last_choices, wrong_choices
+    if feedback == "correct":
+        # Honor the model's own forward action - it read the real button
+        # labels. Fallback is the next control; a bare advance could re-press
+        # "Check my work", which stays enabled on the feedback view. Never keep
+        # a backward click - a misread state must not return to the question.
+        forward = [
+            a
+            for a in actions
+            if a[0] == "advance"
+            or (
+                a[0] == "click"
+                and re.search(
+                    r"next|continue|proceed|done|finish|submit|forward", a[1], re.IGNORECASE
+                )
+                and not re.search(
+                    r"return|back|question|retry|prev", a[1], re.IGNORECASE
+                )
+            )
+        ]
+        return (forward or [("advance", "next")]), [], []
+    if feedback == "incorrect":
+        # Burning is only reliable for a single entry: a wrong verdict on one
+        # chosen option spends it. For multi-blank answers the verdict does not
+        # say which entry failed, and match/move ("a -> b") or anchored
+        # ("sentence | answer") arguments are not spent choices at all.
+        if len(last_choices) == 1:
+            arg = last_choices[0]
+            if arg and "->" not in arg and "|" not in arg and arg not in wrong_choices:
+                wrong_choices.append(arg)
+        # Prefer the model's own return-to-question click - it named the
+        # button it actually saw. Inject the usual label only as a fallback.
+        # Never keep forward clicks (Next/Submit): returning must not skip.
+        back = [
+            a
+            for a in actions
+            if a[0] == "click" and re.search(r"return|back|question|retry", a[1], re.IGNORECASE)
+        ]
+        return (back or [("click", "Return to Question")]), [], wrong_choices[-12:]
+    return actions, last_choices, wrong_choices
+
+
+def burned_choices(page_text: str) -> list[str]:
+    """Option labels the page itself already marks incorrect."""
+    found = []
+    for match in re.finditer(
+        r"(?:Radio|Checkbox)\s+\[[x ]\]\s+(.+?)\s*\(marked incorrect\)",
+        page_text or "",
+    ):
+        label = " ".join(match.group(1).split())
+        label = re.sub(r"\s*(in)?correct$", "", label).strip()
+        if label and label not in found:
+            found.append(label)
+    return found
+
+
+def wrong_choices_note(wrong_choices: list[str]) -> str:
+    """Prompt text telling the model which answers already failed."""
+    if not wrong_choices:
+        return ""
+    tried = "; ".join(wrong_choices[-8:])
+    return (
+        "These answers were already marked incorrect for this question - "
+        f"choose a different one: {tried}."
+    )
+
+
+def feedback_state(page_text: str) -> str:
+    """'correct', 'incorrect', or '' from the visible answer-feedback state.
+
+    Connect shows 'Check my work mode' + 'Return to question' for BOTH results
+    - the marker word beside the tried option is what differs. Never treat the
+    return button alone as incorrect: that misreads a green check as a failure.
+    """
+    raw = page_text or ""
+    # The synthesized "Question type:" header is our own summary, not page
+    # content - a header word like "correct" must never read as a verdict.
+    if raw.lower().startswith("question type"):
+        raw = raw.split("\n", 1)[1] if "\n" in raw else ""
+    text = " ".join(raw.split())[:6000]
+    if "(marked incorrect)" in text or re.search(
+        r"answer (is|was) incorrect|that'?s incorrect|answer is not correct|"
+        r"answer\s*[.:]?\s+incorrect|answer incorrect",
+        text,
+        re.IGNORECASE,
+    ):
+        return "incorrect"
+    if "(marked correct)" in text or re.search(
+        r"answer mode|answer (is|was) correct|that'?s correct|you'?re correct|"
+        r"well done|great job",
+        text,
+        re.IGNORECASE,
+    ):
+        return "correct"
+    # Standalone marker lines beside the tried option.
+    lines = [line.strip().casefold() for line in raw.splitlines()]
+    if "incorrect" in lines:
+        return "incorrect"
+    if "correct" in lines:
+        return "correct"
+    # On the review view ("Check my work mode"), the verdict can ride at the
+    # end of an answer line - "Fill in the blank Edit Unavailable edema Correct".
+    # Only trust a trailing marker when the review view is actually up, and let
+    # any incorrect line win over correct ones in a mixed review.
+    if "check my work mode" in text.casefold() or "return to question" in text.casefold():
+        if any(line.endswith("incorrect") for line in lines) or re.search(
+            r"\bincorrect\b[.!]", text, re.IGNORECASE
+        ):
+            return "incorrect"
+        if any(line.endswith("correct") for line in lines) or re.search(
+            r"\bcorrect\b[.!]", text, re.IGNORECASE
+        ):
+            return "correct"
+    return ""
 
 
 def browser_kind(exe: str, title: str) -> str | None:
@@ -338,20 +500,33 @@ def read_page(
     """Return page text, url, png bytes, and whether the screenshot was too large."""
     expression = (
         "(() => {"
-        " const text = document.body ? (document.body.innerText || '') : '';"
+        + _DOC_TREE_JS +
         " const vis = (el) => !!(el.offsetParent || el.getClientRects().length);"
+        " const texts = [];"
+        " for (const d of docs) {"
+        "   const t = d.doc.body ? (d.doc.body.innerText || '') : '';"
+        "   if (t.trim()) texts.push(t.trim());"
+        " }"
+        " const text = texts.join('\\n');"
+        " const all = (sel) => docs.flatMap(d => [...d.doc.querySelectorAll(sel)]);"
         " const parts = [];"
-        " document.querySelectorAll('select').forEach(el => {"
+        " all('select').forEach(el => {"
         "   if (!vis(el)) return;"
         "   const opts = Array.from(el.options).map(o => (o.selected ? '[x] ' : '[ ] ') + o.text.trim());"
-        "   if (opts.length) parts.push('Select: ' + opts.join(' | '));"
+        "   let cls = '';"
+        "   for (let n = el, d = 0; n && d < 4; n = n.parentElement, d++) cls += ' ' + (n.className || '');"
+        "   const flag = /incorrect/i.test(cls) ? ' (marked incorrect)' : (/correct/i.test(cls) ? ' (marked correct)' : '');"
+        "   if (opts.length) parts.push('Select: ' + opts.join(' | ') + flag);"
         " });"
-        " document.querySelectorAll('input, textarea').forEach(el => {"
+        " all('input, textarea').forEach(el => {"
         "   if (!vis(el)) return;"
         "   const ty = (el.type || 'text').toLowerCase();"
         "   if (ty === 'radio' || ty === 'checkbox') {"
-        "     const label = (el.labels && el.labels.length ? el.labels[0].innerText : (el.getAttribute('aria-label') || el.value || '')).trim();"
-        "     parts.push((ty === 'checkbox' ? 'Checkbox' : 'Radio') + ' ' + (el.checked ? '[x] ' : '[ ] ') + label);"
+        "     const labEl = (el.labels && el.labels.length ? el.labels[0] : el.closest('label'));"
+        "     const label = (labEl ? labEl.innerText : (el.getAttribute('aria-label') || el.value || '')).trim();"
+        "     const cls = ((el.className || '') + ' ' + (labEl ? labEl.className || '' : '') + ' ' + (labEl && labEl.parentElement ? labEl.parentElement.className || '' : '')).toString();"
+        "     const flag = (/incorrect/i.test(cls) || /[\\n\\r]+\\s*incorrect\\s*$/i.test(label)) ? ' (marked incorrect)' : ((/correct/i.test(cls) || /[\\n\\r]+\\s*correct\\s*$/i.test(label)) ? ' (marked correct)' : '');"
+        "     parts.push((ty === 'checkbox' ? 'Checkbox' : 'Radio') + ' ' + (el.checked ? '[x] ' : '[ ] ') + label + flag);"
         "   } else if (ty === 'button' || ty === 'submit') {"
         "     const v = (el.value || '').trim();"
         "     if (v) parts.push('Button: ' + v);"
@@ -359,28 +534,47 @@ def read_page(
         "     parts.push('Input: ' + ((el.value || el.placeholder || '').trim() || '(empty)'));"
         "   }"
         " });"
-        " document.querySelectorAll('[contenteditable=true]').forEach(el => {"
+        " all('[contenteditable=true]').forEach(el => {"
         "   if (vis(el)) parts.push('Editable: ' + (el.innerText || '').trim().slice(0, 120));"
         " });"
+        " const btnNames = [];"
+        " all('button, [role=\"button\"], input[type=\"submit\"]').forEach(el => {"
+        "   if (!vis(el)) return;"
+        "   const n = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();"
+        "   if (n && !btnNames.includes(n)) btnNames.push(n.slice(0, 60) + (el.disabled ? ' [disabled]' : ''));"
+        " });"
+        " if (btnNames.length) parts.push('Buttons: ' + btnNames.join(' | '));"
+        " all('.label-box, [apppickdrop]').forEach(el => {"
+        "   if (!vis(el)) return;"
+        "   const tx = (el.innerText || el.getAttribute('aria-label') || '').trim().split('\\n')[0];"
+        "   if (tx) parts.push('Label tile: ' + tx.slice(0, 80) + (el.closest('.drop-zone') ? ' (in a drop zone)' : ''));"
+        " });"
+        " all('.drop-zone').forEach(el => {"
+        "   if (!vis(el)) return;"
+        "   const tx = (el.innerText || el.getAttribute('aria-label') || '').trim();"
+        "   if (tx) parts.push('Drop zone: ' + tx.slice(0, 160));"
+        " });"
         " const roles = '[role=\"option\"],[role=\"radio\"],[role=\"checkbox\"],[role=\"menuitemradio\"],[role=\"menuitemcheckbox\"]';"
-        " document.querySelectorAll(roles).forEach(el => {"
+        " all(roles).forEach(el => {"
         "   if (!vis(el)) return;"
         "   const st = el.getAttribute('aria-checked') || el.getAttribute('aria-selected');"
         "   const mark = st === 'true' ? '[x] ' : (st === 'false' ? '[ ] ' : '');"
         "   const tx = (el.innerText || el.getAttribute('aria-label') || '').trim();"
         "   if (tx) parts.push(mark + tx);"
         " });"
-        " const countOf = (sel) => [...document.querySelectorAll(sel)].filter(vis).length;"
+        " const countOf = (sel) => all(sel).filter(vis).length;"
         " const cb = countOf('input[type=\"checkbox\"]') + countOf('[role=\"checkbox\"]');"
         " const rb = countOf('input[type=\"radio\"]') + countOf('[role=\"radio\"]');"
         " const sl = countOf('select');"
-        " const fi = countOf('input.fitb-input, textarea.fitb-input');"
+        " const fi = countOf('input.fitb-input, textarea.fitb-input, input[type=\"text\"], input:not([type])');"
         " const ord = countOf('.choice-item[draggable=\"true\"], [data-drop-target-for-element]');"
         " const mrow = countOf('.match-row');"
-        " const mtile = countOf('[draggable=\"true\"]');"
+        " const mtile = countOf('[draggable=\"true\"]') + countOf('.label-box');"
+        " const zones = mrow + countOf('.drop-zone, .droppableContainer');"
         " const kinds = [];"
         " if (mrow && mtile) kinds.push('matching - drag ' + mtile + ' items onto ' + mrow + ' labeled targets, use match: <item> -> <target> per pair');"
-        " if (cb > 1) kinds.push('multiple select - ' + cb + ' checkbox options, choose ALL correct');"
+        " if (!mrow && mtile && zones) kinds.push('labeling - drag ' + mtile + ' label tiles onto ' + zones + ' drop zones; each zone describes what belongs there - use match: <label> -> <zone description words> per pair');"
+        " if (cb > 1) kinds.push('multiple select - ' + cb + ' checkbox options, choose ALL that apply');"
         " if (rb > 1) kinds.push('single choice - ' + rb + ' radio options, choose exactly ONE');"
         " if (fi) kinds.push('fill in the blank - ' + fi + ' text field' + (fi > 1 ? 's' : ''));"
         " if (sl) kinds.push('dropdown - ' + sl + ' select' + (sl > 1 ? 's' : ''));"
@@ -769,8 +963,8 @@ def _trusted_click(session: "CdpSession", x: float, y: float) -> None:
     time.sleep(0.15)
 
 
-def _trusted_drag(session: "CdpSession", x: float, y: float, x2: float, y2: float) -> None:
-    """A real mouse drag. HTML5 drag-and-drop needs moved steps between press and release."""
+def _drag_press(session: "CdpSession", x: float, y: float) -> None:
+    """Press and start a drag - lifting the tile can reflow the zone layout."""
     session.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
     time.sleep(0.1)
     session.call(
@@ -778,6 +972,16 @@ def _trusted_drag(session: "CdpSession", x: float, y: float, x2: float, y2: floa
         {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
     )
     time.sleep(0.15)
+    session.call(
+        "Input.dispatchMouseEvent",
+        {"type": "mouseMoved", "x": x + 8, "y": y + 8, "button": "left", "buttons": 1},
+    )
+    time.sleep(0.2)
+
+
+def _drag_finish(session: "CdpSession", x: float, y: float, x2: float, y2: float) -> None:
+    """Move a pressed drag to the target and release. HTML5 drag-and-drop needs
+    moved steps between press and release."""
     steps = 12
     for i in range(1, steps + 1):
         mx = x + (x2 - x) * i / steps
@@ -797,6 +1001,37 @@ def _trusted_drag(session: "CdpSession", x: float, y: float, x2: float, y2: floa
         {"type": "mouseReleased", "x": x2, "y": y2, "button": "left", "buttons": 1, "clickCount": 1},
     )
     time.sleep(0.2)
+
+
+def _trusted_drag(session: "CdpSession", x: float, y: float, x2: float, y2: float) -> None:
+    """A real mouse drag in one shot - fine when nothing reflows mid-drag."""
+    _drag_press(session, x, y)
+    _drag_finish(session, x + 8, y + 8, x2, y2)
+
+
+def _type_text(session: "CdpSession", text: str) -> None:
+    """Type characters through the real key pipeline. insertText sets the DOM
+    value without key events - reactive bindings (Ember, Angular) never see it."""
+    for ch in text:
+        upper = ch.upper()
+        if ch.isalpha():
+            code, vk = "Key" + upper, ord(upper)
+        elif ch.isdigit():
+            code, vk = "Digit" + ch, ord(ch)
+        elif ch == " ":
+            code, vk = "Space", 32
+        else:
+            code, vk = "", 0
+        base = {
+            "key": ch,
+            "code": code or ch,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        }
+        session.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", **base})
+        session.call("Input.dispatchKeyEvent", {"type": "char", "text": ch, **base})
+        session.call("Input.dispatchKeyEvent", {"type": "keyUp", **base})
+        time.sleep(0.02)
 
 
 def _run_plan(session: "CdpSession", raw: str) -> tuple[str, bool] | None:
@@ -822,7 +1057,7 @@ def _run_plan(session: "CdpSession", raw: str) -> tuple[str, bool] | None:
                 _trusted_drag(session, x, y, x2, y2)
         elif act == "type":
             _trusted_click(session, x, y)
-            session.call("Input.insertText", {"text": str(step.get("text") or "")})
+            _type_text(session, str(step.get("text") or ""))
             time.sleep(0.15)
     return str(data.get("result") or "done"), bool(data.get("repick"))
 
@@ -875,23 +1110,39 @@ def _key_event_params(key: str) -> dict:
     return {"key": k, "code": k, "windowsVirtualKeyCode": 0, "nativeVirtualKeyCode": 0}
 
 
+# Every interactive document on the page: the top document plus every
+# reachable same-origin iframe/frame document, each with the pixel offset to
+# add to element rects so plan coordinates land in main-frame viewport space.
+_DOC_TREE_JS = (
+    " const docs = [];"
+    " const visit = (doc, ox, oy) => {"
+    "   if (!doc) return;"
+    "   docs.push({doc, ox, oy});"
+    "   doc.querySelectorAll('iframe, frame').forEach((f) => {"
+    "     try {"
+    "       const cd = f.contentDocument;"
+    "       if (!cd || !cd.body) return;"
+    "       const r = f.getBoundingClientRect();"
+    "       visit(cd, ox + r.left + (f.clientLeft || 0), oy + r.top + (f.clientTop || 0));"
+    "     } catch (e) {}"
+    "   });"
+    " };"
+    " try { visit(document, 0, 0); } catch (e) {}"
+)
+
+
 def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
     """Script that selects one answer on the page."""
     script = """
 (() => {
-  const anchor = __ANCHOR__;
+  let anchor = __ANCHOR__;
   const answer = __ANSWER__;
   const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   if (!answer) return 'refused';
-
-  const docs = [];
-  const visit = (win) => {
-    try { docs.push(win.document); } catch (e) { return; }
-    for (let i = 0; i < win.frames.length; i++) {
-      try { visit(win.frames[i]); } catch (e) {}
-    }
-  };
-  visit(window);
+  // "choose: X | X" anchors to any field whose options list contains X -
+  // that scrambles multi-blank answers. A self-anchor is no anchor.
+  if (anchor === answer) anchor = '';
+""" + _DOC_TREE_JS + """
 
   const nodes = (root, selector) => {
     const found = [...root.querySelectorAll(selector)];
@@ -903,10 +1154,50 @@ def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
 
   const textOf = (el) => norm(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
 
+  // Text that precedes the field in reading order. On a multi-blank sentence
+  // each blank's anchor words sit right before it, so the distance from the
+  // anchor to the field is the sharpest scope signal available.
+  const precedingText = (el) => {
+    let text = '';
+    let node = el;
+    for (let depth = 0; depth < 6 && node && text.length < 900; depth++) {
+      let sib = node.previousSibling;
+      while (sib && text.length < 900) {
+        text = (sib.textContent || '') + ' ' + text;
+        sib = sib.previousSibling;
+      }
+      node = node.parentElement || node.host || null;
+    }
+    return norm(text).slice(-900);
+  };
+
+  // Text that follows the field in reading order. Sentences shaped
+  // "The ___ is made up of ..." put their distinguishing words after the
+  // blank, so an anchor can be nearer the correct field from the right side.
+  const followingText = (el) => {
+    let text = '';
+    let node = el;
+    for (let depth = 0; depth < 6 && node && text.length < 900; depth++) {
+      let sib = node.nextSibling;
+      while (sib && text.length < 900) {
+        text = text + ' ' + (sib.textContent || '');
+        sib = sib.nextSibling;
+      }
+      node = node.parentElement || node.host || null;
+    }
+    return norm(text).slice(0, 900);
+  };
+
   const scopeLength = (el) => {
     if (!anchor) return 0;
-    let node = el;
     let best = 1000000;
+    const pre = precedingText(el);
+    const at = pre.lastIndexOf(anchor);
+    if (at >= 0) best = pre.length - (at + anchor.length);
+    const post = followingText(el);
+    const atPost = post.indexOf(anchor);
+    if (atPost >= 0) best = Math.min(best, atPost);
+    let node = el;
     for (let i = 0; i < 8 && node; i++) {
       const text = norm(node.innerText || node.textContent || '');
       if (text.includes(anchor)) best = Math.min(best, text.length);
@@ -917,16 +1208,47 @@ def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
 
   const inScope = (el) => !anchor || scopeLength(el) < anchor.length + 500;
 
-  const planClick = (el) => {
+  // A one-letter answer only matches a choice labeled with that letter
+  // ("C.", "C)", "(C)"). The substring fallback is unsafe for single letters.
+  const letterOnly = /^[a-z]$/.test(answer);
+  const letterMatch = (t) => letterOnly && (
+    t.startsWith(answer + '.') || t.startsWith(answer + ')') ||
+    t.startsWith(answer + ':') || t.startsWith(answer + '-') ||
+    t.startsWith('(' + answer + ')')
+  );
+  // Quiz platforms append "Incorrect"/"Correct" markers to a tried option.
+  const clean = (t) => t.replace(/\s+(in)?correct$/i, '').trim();
+  // Markup may break symbols onto their own lines (3 Na + and 2 K +), so
+  // compare with all whitespace removed as a fallback.
+  const squash = (s) => s.replace(/\s+/g, '');
+  const textHit = (t) => t === answer || letterMatch(t) || clean(t) === answer
+    || squash(t) === squash(answer) || squash(clean(t)) === squash(answer);
+  // An option already marked incorrect must not be picked again. Climb a few
+  // ancestors - the marker class sits on the option's own wrapper - but not so
+  // far that a shared container burns every option.
+  const burned = (el) => {
+    for (let n = el, depth = 0; n && depth < 4; n = n.parentElement || n.host || null, depth++) {
+      if (/incorrect/i.test(n.className || '')) return true;
+    }
+    return false;
+  };
+  const vis = (el) => !!(
+    (el.offsetParent || el.getClientRects().length) &&
+    getComputedStyle(el).visibility !== 'hidden'
+  );
+
+  const planClick = (el, d) => {
+    const off = d || {ox: 0, oy: 0};
     el.scrollIntoView({block: 'center', inline: 'center'});
     const r = el.getBoundingClientRect();
-    return {act: 'click', x: r.left + r.width / 2, y: r.top + r.height / 2};
+    return {act: 'click', x: off.ox + r.left + r.width / 2, y: off.oy + r.top + r.height / 2};
   };
-  const planType = (el, value) => {
+  const planType = (el, value, d) => {
+    const off = d || {ox: 0, oy: 0};
     el.scrollIntoView({block: 'center', inline: 'center'});
     const r = el.getBoundingClientRect();
     el.value = '';
-    return {act: 'type', x: r.left + r.width / 2, y: r.top + r.height / 2, text: value};
+    return {act: 'type', x: off.ox + r.left + r.width / 2, y: off.oy + r.top + r.height / 2, text: value};
   };
   const pack = (plan, result, repick) => {
     const data = {plan, result};
@@ -951,13 +1273,13 @@ def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
     return 'chose ' + answer;
   };
 
-  const pickRow = (doc) => {
-    const rows = nodes(doc, '.choice-row, .form-check, [role="option"], [role="radio"], [role="checkbox"]');
-    let matches = rows.filter((el) => textOf(el) === answer && inScope(el));
-    if (!matches.length) {
+  const pickRow = (doc, d) => {
+    const rows = nodes(doc, '.choice-row, .form-check, .answer-choice, .answer__label--mc, [role="option"], [role="radio"], [role="checkbox"], label');
+    let matches = rows.filter((el) => vis(el) && !burned(el) && textHit(textOf(el)) && inScope(el));
+    if (!matches.length && !letterOnly) {
       matches = rows.filter((el) => {
         const t = textOf(el);
-        return t.length > answer.length && t.includes(answer) && inScope(el);
+        return vis(el) && !burned(el) && t.length > answer.length && t.includes(answer) && inScope(el);
       });
       matches.sort((a, b) => textOf(a).length - textOf(b).length);
     }
@@ -965,35 +1287,84 @@ def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
     const row = matches[0];
     const input = row.querySelector('input[type="radio"], input[type="checkbox"]');
     if (input && input.checked) return 'chose ' + answer;
+    if (row.tagName === 'INPUT' && row.checked) return 'chose ' + answer;
     const clickable = row.querySelector('._clickable, label') || input || row;
-    return pack([planClick(clickable)], 'chose ' + answer);
+    return pack([planClick(clickable, d)], 'chose ' + answer);
   };
 
-  const pickText = (doc) => {
-    const inputs = nodes(doc, 'input.fitb-input, textarea.fitb-input');
+  const pickInput = (doc, d) => {
+    // Plain radio/checkbox markup: the input's label holds the answer text.
+    const inputs = nodes(doc, 'input[type="radio"], input[type="checkbox"]');
     if (!inputs.length) return '';
-    if (!anchor && inputs.length > 1) return 'need a sentence';
-    const holders = [];
-    inputs.forEach((el) => {
-      const holder = el.closest('p, li, td') || el.parentElement;
-      if (holder && !holders.includes(holder)) holders.push(holder);
-    });
-    const pool = holders.filter(inScope);
-    if (!pool.length) return '';
-    pool.sort((a, b) => scopeLength(a) - scopeLength(b));
-    const fields = inputs.filter((el) => pool[0].contains(el));
-    const words = answer.split(' ').filter(Boolean);
-    if (fields.length === 1 || words.length === 1 && fields.length > 1 && fields.filter((el) => !norm(el.value)).length === 1) {
-      const field = fields.length === 1 ? fields[0] : fields.filter((el) => !norm(el.value))[0];
-      return pack([planType(field, answer)], 'chose ' + answer);
+    const labelOf = (el) => {
+      if (el.labels && el.labels.length) return norm(el.labels[0].innerText || '');
+      const wrap = el.closest('label');
+      if (wrap) return norm(wrap.innerText || '');
+      return norm(el.getAttribute('aria-label') || '');
+    };
+    let matches = inputs.filter((el) => !el.disabled && vis(el) && !burned(el) && textHit(labelOf(el)) && inScope(el));
+    if (!matches.length && !letterOnly) {
+      matches = inputs.filter((el) => {
+        const t = labelOf(el);
+        return !el.disabled && vis(el) && !burned(el) && t.length > answer.length && t.includes(answer) && inScope(el);
+      });
+      matches.sort((a, b) => labelOf(a).length - labelOf(b).length);
     }
-    if (words.length === fields.length) {
-      return pack(fields.map((field, index) => planType(field, words[index])), 'chose ' + answer);
-    }
-    return '';
+    if (!matches.length) return '';
+    const input = matches[0];
+    if (input.checked) return 'chose ' + answer;
+    const label = (input.labels && input.labels[0]) || input.closest('label') || input;
+    return pack([planClick(label, d)], 'chose ' + answer);
   };
 
-  const openMenu = (doc) => {
+  const pickButton = (doc, d) => {
+    // Toggle-style choices: True/False rendered as buttons carrying a state
+    // suffix (", unselected") rather than radio inputs.
+    const stateless = (t) => norm(t).replace(/\s*,?\s*(un)?selected$/, '');
+    const cands = nodes(doc, 'button, [role="button"]');
+    const matches = cands.filter((el) => vis(el) && !burned(el) && inScope(el) && textHit(stateless(textOf(el))));
+    if (!matches.length) return '';
+    return pack([planClick(matches[0], d)], 'chose ' + answer);
+  };
+
+  const pickLeaf = (doc, d) => {
+    // Custom quiz markup: click the innermost element whose whole text is the answer.
+    const cands = nodes(doc, 'li, div, span, p, td');
+    const matches = cands.filter((el) => vis(el) && !burned(el) && textHit(textOf(el)) && inScope(el));
+    if (!matches.length) return '';
+    const inner = matches.filter((el) => !matches.some((other) => other !== el && el.contains(other)));
+    return pack([planClick(inner[0] || matches[0], d)], 'chose ' + answer);
+  };
+
+  const pickText = (doc, d) => {
+    // Blank fields: Connect's fitb class plus any plain editable text input.
+    const inputs = nodes(doc, 'input.fitb-input, textarea.fitb-input, input[type="text"], input[type="search"], input[type="number"], input[type="email"], input[type="url"], input[type="tel"], input:not([type]), textarea')
+      .filter((el) => vis(el) && !el.disabled && !el.readOnly);
+    if (!inputs.length) return '';
+    if (anchor) {
+      // Several blanks can share one sentence - the sharpest scope is the
+      // text right before each field, which scopeLength already measures.
+      const pool = inputs.filter(inScope);
+      if (!pool.length) return '';
+      pool.sort((a, b) => scopeLength(a) - scopeLength(b));
+      return pack([planType(pool[0], answer, d)], 'chose ' + answer);
+    }
+    const words = answer.split(' ').filter(Boolean);
+    if (inputs.length > 1) {
+      // Word-per-blank sequential fill ("choose: arrector pili" -> two
+      // adjacent blanks), or a single word into the first empty field.
+      if (words.length === inputs.length)
+        return pack(inputs.map((f, i) => planType(f, words[i], d)), 'chose ' + answer);
+      if (words.length === 1) {
+        const empty = inputs.find((el) => !norm(el.value));
+        if (empty) return pack([planType(empty, answer, d)], 'chose ' + answer);
+      }
+      return 'need a sentence';
+    }
+    return pack([planType(inputs[0], answer, d)], 'chose ' + answer);
+  };
+
+  const openMenu = (doc, d) => {
     const openers = nodes(doc, 'button, [role="button"], [role="combobox"]').filter((el) => {
       const text = textOf(el);
       return (text === 'click to select' || text === '(click to select)') && inScope(el);
@@ -1005,19 +1376,26 @@ def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
     if (opener.getAttribute('aria-expanded') === 'true') return '';
     if (window.__agentHoyMenuOpened === __CALL__) return '';
     window.__agentHoyMenuOpened = __CALL__;
-    return pack([planClick(opener)], 'menu open', true);
+    return pack([planClick(opener, d)], 'menu open', true);
   };
 
-  for (const doc of docs) {
+  for (const d of docs) {
+    const doc = d.doc;
     const selected = pickSelect(doc);
     if (selected) return selected;
-    const chosen = pickRow(doc);
+    const chosen = pickRow(doc, d);
     if (chosen) return chosen;
-    const typed = pickText(doc);
+    const input = pickInput(doc, d);
+    if (input) return input;
+    const typed = pickText(doc, d);
     if (typed) return typed;
+    const toggle = pickButton(doc, d);
+    if (toggle) return toggle;
+    const leaf = pickLeaf(doc, d);
+    if (leaf) return leaf;
   }
-  for (const doc of docs) {
-    const menuPlan = openMenu(doc);
+  for (const d of docs) {
+    const menuPlan = openMenu(d.doc, d);
     if (menuPlan) return menuPlan;
   }
   return 'not found';
@@ -1030,24 +1408,100 @@ def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
     )
 
 
-def _match_expression(source: str, target: str) -> str:
-    """Script that drags a tile onto the drop zone of a labeled match row."""
+def _match_point_expression(kind: str, key: str) -> str:
+    """Center coordinates of the tile or drop zone matching key, measured NOW."""
+    script = """
+(() => {
+  const key = __KEY__;
+  const wantTile = __KIND__;
+  const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+""" + _DOC_TREE_JS + """
+  const textOf = (el) => norm(el.innerText || el.textContent || '');
+  for (const d of docs) {
+    if (wantTile) {
+      const usable = (el) => !el.disabled
+        && el.getAttribute('aria-disabled') !== 'true'
+        && !(el.classList && el.classList.contains('disabled'));
+      const strongHits = [...d.doc.querySelectorAll('[draggable=true], .label-box.draggable, .label-box[apppickdrop]')].filter((el) => {
+        const t = textOf(el);
+        const aria = norm(el.getAttribute('aria-label') || '');
+        return t === key || t.includes(key) || aria.startsWith(key);
+      });
+      const looseHits = [...d.doc.querySelectorAll('[draggable=true], .label-box.draggable, .label-box[apppickdrop]')].filter((el) => {
+        const t = textOf(el);
+        return t.length > 2 && key.startsWith(t);
+      });
+      const hits = strongHits.length ? strongHits : looseHits;
+      hits.sort((a, b) => textOf(a).length - textOf(b).length);
+      const live = hits.filter(usable);
+      const tile = (live.length ? live : hits)[0];
+      if (tile) {
+        tile.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        const r = tile.getBoundingClientRect();
+        return JSON.stringify({x: d.ox + r.left + r.width / 2, y: d.oy + r.top + r.height / 2});
+      }
+    } else {
+      const rows = [...d.doc.querySelectorAll('.match-row, .drop-zone, .droppableContainer')].filter((el) =>
+        textOf(el).includes(key) || norm(el.getAttribute('aria-label') || '').includes(key));
+      rows.sort((a, b) => textOf(a).length - textOf(b).length);
+      const row = rows[0];
+      if (row) {
+        const zone = row.querySelector('.droppableContainer') || row;
+        zone.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        const r = zone.getBoundingClientRect();
+        return JSON.stringify({x: d.ox + r.left + r.width / 2, y: d.oy + r.top + r.height / 2});
+      }
+    }
+  }
+  return '';
+})()
+"""
+    return script.replace("__KEY__", json.dumps(" ".join(key.casefold().split()))).replace(
+        "__KIND__", "true" if kind == "tile" else "false"
+    )
+
+
+def _eval_point(session: "CdpSession", kind: str, key: str) -> tuple[float, float] | None:
+    result = session.call(
+        "Runtime.evaluate",
+        {"expression": _match_point_expression(kind, key), "returnByValue": True},
+    )
+    raw = (result.get("result") or {}).get("value")
+    try:
+        point = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        point = None
+    if isinstance(point, dict) and point.get("x") is not None:
+        return float(point["x"]), float(point["y"])
+    return None
+
+
+def _native_dnd_probe(session: "CdpSession") -> bool:
+    """True when the page uses HTML5 drag-and-drop (SmartBook matching):
+    native draggable items paired with .match-row targets. Synthetic mouse
+    drags cannot trigger these - they need real DragEvents."""
+    expr = (
+        "(() => {"
+        + _DOC_TREE_JS
+        + " for (const d of docs) {"
+        " if (d.doc.querySelector('.draggableItem[draggable=true], .draggableItem')"
+        " && d.doc.querySelector('.match-row')) return 'yes';"
+        " } return ''; })()"
+    )
+    result = session.call("Runtime.evaluate", {"expression": expr, "returnByValue": True})
+    return (result.get("result") or {}).get("value") == "yes"
+
+
+def _dnd_expression(source: str, target: str) -> str:
+    """Script that performs an HTML5 drag-and-drop: dragstart on the item,
+    dragenter/dragover/drop on the target zone, dragend on the item."""
     script = """
 (() => {
   const src = __SRC__;
   const dst = __DST__;
   const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   if (!src || !dst) return 'refused';
-
-  const docs = [];
-  const visit = (win) => {
-    try { docs.push(win.document); } catch (e) { return; }
-    for (let i = 0; i < win.frames.length; i++) {
-      try { visit(win.frames[i]); } catch (e) {}
-    }
-  };
-  visit(window);
-
+""" + _DOC_TREE_JS + """
   const nodes = (root, selector) => {
     const found = [...root.querySelectorAll(selector)];
     root.querySelectorAll('*').forEach((el) => {
@@ -1063,14 +1517,169 @@ def _match_expression(source: str, target: str) -> str:
     return {x: r.left + r.width / 2, y: r.top + r.height / 2};
   };
 
-  for (const doc of docs) {
-    const allTiles = nodes(doc, '[draggable=true]');
-    const allRows = nodes(doc, '.match-row');
-    const pickTiles = (key) => allTiles.filter((el) => {
-      const t = textOf(el);
-      return t === key || t.includes(key) || (key.includes(t) && t.length > 2);
+  for (const d of docs) {
+    const doc = d.doc;
+    const allTiles = nodes(doc, '[draggable=true], .draggableItem, .label-box.draggable, .label-box[apppickdrop]');
+    const allRows = nodes(doc, '.match-row, .drop-zone, .droppableContainer, .dropWrapper, .dropHolder');
+    const usable = (el) => !el.disabled
+      && el.getAttribute('aria-disabled') !== 'true'
+      && !(el.classList && el.classList.contains('disabled'));
+    const pickTiles = (key) => {
+      const strong = allTiles.filter((el) => {
+        const t = textOf(el);
+        const aria = norm(el.getAttribute('aria-label') || '');
+        return t === key || t.includes(key) || aria.startsWith(key);
+      });
+      const loose = allTiles.filter((el) => {
+        const t = textOf(el);
+        return t.length > 2 && key.startsWith(t);
+      });
+      const hits = strong.length ? strong : loose;
+      const live = hits.filter(usable);
+      return live.length ? live : hits;
+    };
+    const pickRows = (key) => allRows.filter((el) =>
+      textOf(el).includes(key) || norm(el.getAttribute('aria-label') || '').includes(key));
+    let tiles = pickTiles(src);
+    let rows = pickRows(dst);
+    let swapped = false;
+    if (!tiles.length || !rows.length) {
+      const swappedTiles = pickTiles(dst);
+      const swappedRows = pickRows(src);
+      if (swappedTiles.length && swappedRows.length) {
+        tiles = swappedTiles;
+        rows = swappedRows;
+        swapped = true;
+      }
+    }
+    if (!tiles.length || !rows.length) continue;
+    tiles.sort((a, b) => textOf(a).length - textOf(b).length);
+    rows.sort((a, b) => textOf(a).length - textOf(b).length);
+    const tile = tiles[0];
+    const zone = rows[0].querySelector('.droppableContainer, .dropWrapper, .dropHolder, .match-single-response-wrapper') || rows[0];
+    const p1 = center(tile);
+    const p2 = center(zone);
+    const dt = new DataTransfer();
+    const fire = (el, type, x, y) => {
+      el.dispatchEvent(new DragEvent(type, {
+        bubbles: true, cancelable: true, dataTransfer: dt,
+        clientX: x, clientY: y, screenX: x, screenY: y,
+      }));
+    };
+    fire(tile, 'dragstart', p1.x, p1.y);
+    fire(zone, 'dragenter', p2.x, p2.y);
+    fire(zone, 'dragover', p2.x, p2.y);
+    fire(zone, 'drop', p2.x, p2.y);
+    fire(tile, 'dragend', p2.x, p2.y);
+    return JSON.stringify({result: 'matched ' + (swapped ? dst + ' -> ' + src : src + ' -> ' + dst)});
+  }
+  return 'not found: ' + src + ' -> ' + dst;
+})()
+"""
+    return (
+        script.replace("__SRC__", json.dumps(" ".join(source.casefold().split())))
+        .replace("__DST__", json.dumps(" ".join(target.casefold().split())))
+    )
+
+
+def _eval_dnd(session: "CdpSession", source: str, target: str) -> str:
+    result = session.call(
+        "Runtime.evaluate",
+        {"expression": _dnd_expression(source, target), "returnByValue": True},
+    )
+    raw = str((result.get("result") or {}).get("value") or "not found")
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get("result"):
+            return str(data["result"])
+    except (TypeError, ValueError):
+        pass
+    return raw
+
+
+def _two_phase_drag(session: "CdpSession", source: str, target: str) -> str:
+    """Drag a tile onto a zone in two phases. Lifting the tile reflows the zone
+    layout - the origin zone shrinks and zones below shift up - so the target
+    is measured only AFTER the lift, never from pre-drag geometry."""
+    src_pt = _eval_point(session, "tile", source)
+    dst_pt = _eval_point(session, "zone", target)
+    swapped = False
+    if (not src_pt or not dst_pt) and (src_pt or dst_pt):
+        pass  # one side missing - can't swap meaningfully
+    if not src_pt or not dst_pt:
+        # The model may swap source and target; accept either direction.
+        alt_src = _eval_point(session, "tile", target)
+        alt_dst = _eval_point(session, "zone", source)
+        if alt_src and alt_dst:
+            src_pt, dst_pt, swapped = alt_src, alt_dst, True
+        else:
+            return f"not found: {source} -> {target}"
+    sx, sy = src_pt
+    _drag_press(session, sx, sy)
+    time.sleep(0.5)  # let the reflow settle after the lift
+    fresh_dst = _eval_point(session, "zone", source if swapped else target)
+    if fresh_dst:
+        _drag_finish(session, sx + 8, sy + 8, fresh_dst[0], fresh_dst[1])
+    else:
+        _drag_finish(session, sx + 8, sy + 8, sx, sy)  # release back at origin
+        return f"not found: {source} -> {target}"
+    return f"matched {source} -> {target}"
+
+
+def _match_expression(source: str, target: str, mode: str = "drag") -> str:
+    """Script that drags (or click-picks) a tile onto a labeled drop zone."""
+    script = """
+(() => {
+  const src = __SRC__;
+  const dst = __DST__;
+  const mode = __MODE__;
+  const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  if (!src || !dst) return 'refused';
+""" + _DOC_TREE_JS + """
+  const nodes = (root, selector) => {
+    const found = [...root.querySelectorAll(selector)];
+    root.querySelectorAll('*').forEach((el) => {
+      if (el.shadowRoot) found.push(...nodes(el.shadowRoot, selector));
     });
-    const pickRows = (key) => allRows.filter((el) => textOf(el).includes(key));
+    return found;
+  };
+
+  const textOf = (el) => norm(el.innerText || el.textContent || '');
+  const center = (el, d) => {
+    el.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    const r = el.getBoundingClientRect();
+    return {x: d.ox + r.left + r.width / 2, y: d.oy + r.top + r.height / 2};
+  };
+
+  for (const d of docs) {
+    const doc = d.doc;
+    const allTiles = nodes(doc, '[draggable=true], .label-box.draggable, .label-box[apppickdrop]');
+    const allRows = nodes(doc, '.match-row, .drop-zone, .droppableContainer');
+    const usable = (el) => !el.disabled
+      && el.getAttribute('aria-disabled') !== 'true'
+      && !(el.classList && el.classList.contains('disabled'));
+    const pickTiles = (key) => {
+      // "epidermis" contains "dermis" - loose containment must be a PREFIX of
+      // the key (the model may append words after the tile name), and direct
+      // hits always win over prefix hits.
+      const strong = allTiles.filter((el) => {
+        const t = textOf(el);
+        const aria = norm(el.getAttribute('aria-label') || '');
+        return t === key || t.includes(key) || aria.startsWith(key);
+      });
+      const loose = allTiles.filter((el) => {
+        const t = textOf(el);
+        return t.length > 2 && key.startsWith(t);
+      });
+      const hits = strong.length ? strong : loose;
+      // A placed tile leaves a disabled copy in the list - prefer live ones.
+      const live = hits.filter(usable);
+      return live.length ? live : hits;
+    };
+    // A filled zone's visible text becomes the tile name - its description
+    // stays on the aria-label, so match both.
+    const pickRows = (key) => allRows.filter((el) =>
+      textOf(el).includes(key) || norm(el.getAttribute('aria-label') || '').includes(key));
     let tiles = pickTiles(src);
     let rows = pickRows(dst);
     if (!tiles.length || !rows.length) {
@@ -1086,21 +1695,27 @@ def _match_expression(source: str, target: str) -> str:
     tiles.sort((a, b) => textOf(a).length - textOf(b).length);
     rows.sort((a, b) => textOf(a).length - textOf(b).length);
     const zone = rows[0].querySelector('.droppableContainer') || rows[0];
-    tiles[0].scrollIntoView({block: 'nearest', inline: 'nearest'});
-    zone.scrollIntoView({block: 'nearest', inline: 'nearest'});
-    const s = center(tiles[0]);
-    const d = center(zone);
+    const s = center(tiles[0], d);
+    const z = center(zone, d);
+    if (mode === 'click') {
+      // Pick/drop widgets also take a click to lift, then a click to drop.
+      return JSON.stringify({
+        plan: [{act: 'click', x: s.x, y: s.y}, {act: 'click', x: z.x, y: z.y}],
+        result: 'matched ' + src + ' -> ' + dst,
+      });
+    }
     return JSON.stringify({
-      plan: [{act: 'drag', x: s.x, y: s.y, x2: d.x, y2: d.y}],
+      plan: [{act: 'drag', x: s.x, y: s.y, x2: z.x, y2: z.y}],
       result: 'matched ' + src + ' -> ' + dst,
     });
   }
-  return 'not found';
+  return 'not found: ' + src + ' -> ' + dst;
 })()
 """
     return (
         script.replace("__SRC__", json.dumps(" ".join(source.casefold().split())))
         .replace("__DST__", json.dumps(" ".join(target.casefold().split())))
+        .replace("__MODE__", json.dumps(mode))
     )
 
 
@@ -1112,16 +1727,7 @@ def _move_expression(source: str, target: str) -> str:
   const dst = __DST__;
   const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   if (!src || !dst) return 'refused';
-
-  const docs = [];
-  const visit = (win) => {
-    try { docs.push(win.document); } catch (e) { return; }
-    for (let i = 0; i < win.frames.length; i++) {
-      try { visit(win.frames[i]); } catch (e) {}
-    }
-  };
-  visit(window);
-
+""" + _DOC_TREE_JS + """
   const nodes = (root, selector) => {
     const found = [...root.querySelectorAll(selector)];
     root.querySelectorAll('*').forEach((el) => {
@@ -1136,14 +1742,15 @@ def _move_expression(source: str, target: str) -> str:
     if (!m.length) {
       m = items.filter((el) => {
         const t = textOf(el);
-        return t.includes(key) || (key.includes(t) && t.length > 2);
+        return t.includes(key) || (t.length > 2 && key.startsWith(t));
       });
       m.sort((a, b) => textOf(a).length - textOf(b).length);
     }
     return m[0] || null;
   };
 
-  for (const doc of docs) {
+  for (const d of docs) {
+    const doc = d.doc;
     const items = nodes(doc, '.choice-item[draggable=true], .choice-item').filter(
       (el) => el.offsetParent !== null
     );
@@ -1158,8 +1765,8 @@ def _move_expression(source: str, target: str) -> str:
     return JSON.stringify({
       plan: [{
         act: 'drag',
-        x: a.left + a.width / 2, y: a.top + a.height / 2,
-        x2: b.left + b.width / 2, y2: b.top + b.height / 2,
+        x: d.ox + a.left + a.width / 2, y: d.oy + a.top + a.height / 2,
+        x2: d.ox + b.left + b.width / 2, y2: d.oy + b.top + b.height / 2,
       }],
       result: 'moved ' + src + ' -> ' + dst,
     });
@@ -1174,20 +1781,40 @@ def _move_expression(source: str, target: str) -> str:
 
 
 def _match_verify_expression(source: str, target: str) -> str:
-    """True when the labeled match row's drop zone holds the dragged item."""
+    """True when a drop zone holds the dragged item."""
     script = """
 (() => {
   const src = __SRC__;
   const dst = __DST__;
   const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  const rows = [...document.querySelectorAll('.match-row')];
-  const placed = (rowKey, tileKey) => rows.some((row) => {
+""" + _DOC_TREE_JS + """
+  const zones = [];
+  for (const d of docs) {
+    zones.push(...d.doc.querySelectorAll('.match-row, .drop-zone, .droppableContainer'));
+  }
+  const placed = (rowKey, tileKey) => zones.some((row) => {
     const text = norm(row.innerText || '');
     if (!text.includes(rowKey)) return false;
-    const zone = row.querySelector('.droppableContainer');
+    const zone = row.querySelector('.droppableContainer') || row;
     return zone && norm(zone.innerText || '').includes(tileKey);
   });
-  return placed(dst, src) || placed(src, dst);
+  if (placed(dst, src) || placed(src, dst)) return true;
+  // If a zone still shows the target description, the tile should be inside
+  // it - don't accept the tile sitting in some other zone.
+  if (zones.some((row) => norm(row.innerText || '').includes(dst))) return false;
+  // The zone may drop its description once filled, and may hold a copy of the
+  // tile while the original stays disabled in the list - placed when ANY
+  // matching tile sits inside a zone.
+  for (const d of docs) {
+    const tiles = [...d.doc.querySelectorAll('.label-box, [draggable=true], .choice-item')];
+    if (tiles.some((el) => {
+      const t = norm(el.innerText || el.textContent || '');
+      const aria = norm(el.getAttribute('aria-label') || '');
+      return (t === src || t.includes(src) || aria.startsWith(src))
+        && el.closest('.drop-zone, .match-row, .droppableContainer');
+    })) return true;
+  }
+  return false;
 })()
 """
     return (
@@ -1230,17 +1857,31 @@ def _run_one(session: CdpSession, verb: str, argument: str) -> str:
         session.call("Input.dispatchKeyEvent", {"type": "keyUp", **params})
         return f"pressed {key}"
     if verb == "type":
+        # "type: <sentence words> | <text>" - an anchored blank behaves like
+        # choose on a text field; an unanchored type goes to the live field.
+        if "|" in argument:
+            return _run_one(session, "choose", argument)
         text = argument[:500]
         expression = (
             "(() => {"
-            " const el = (document.activeElement && ('value' in document.activeElement) && document.activeElement)"
-            "   || window.__agentHoyField;"
+            + _DOC_TREE_JS +
+            " const editable = (e) => !!(e && e.matches && e.matches('input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=hidden]):not([type=file]), textarea, [contenteditable=true]'));"
+            " let el = editable(document.activeElement) ? document.activeElement : null;"
+            " if (!el && editable(window.__agentHoyField)) el = window.__agentHoyField;"
+            " const textSel = 'input[type=\"text\"], input[type=\"search\"], input[type=\"number\"], input[type=\"email\"], input[type=\"url\"], input[type=\"tel\"], input:not([type]), textarea';"
+            " if (!el) {"
+            "   for (const d of docs) {"
+            "     const f = [...d.doc.querySelectorAll(textSel)].find(e => !e.disabled && !e.readOnly && e.getClientRects().length);"
+            "     if (f) { el = f; break; }"
+            "   }"
+            " }"
             f" const text = {json.dumps(text)};"
-            " if (!el || !('value' in el)) return 'no field';"
-            " el.value = '';"
+            " if (!el) return 'no field';"
+            " const d = docs.find(x => x.doc === el.ownerDocument) || {ox: 0, oy: 0};"
+            " if ('value' in el) el.value = '';"
             " el.scrollIntoView({block: 'center', inline: 'center'});"
             " const r = el.getBoundingClientRect();"
-            " return JSON.stringify({plan: [{act: 'type', x: r.left + r.width / 2, y: r.top + r.height / 2, text: text}], result: 'typed'});"
+            " return JSON.stringify({plan: [{act: 'type', x: d.ox + r.left + r.width / 2, y: d.oy + r.top + r.height / 2, text: text}], result: 'typed'});"
             "})()"
         )
         result = session.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
@@ -1266,17 +1907,23 @@ def _run_one(session: CdpSession, verb: str, argument: str) -> str:
         if len(parts) != 2 or not all(part.strip() for part in parts):
             return "refused"
         source, target = parts[0].strip(), parts[1].strip()
-        for _ in range(3):
-            result = session.call(
-                "Runtime.evaluate",
-                {
-                    "expression": _match_expression(source, target),
-                    "returnByValue": True,
-                },
-            )
-            raw = str((result.get("result") or {}).get("value") or "not found")
-            planned = _run_plan(session, raw)
-            note = planned[0] if planned else raw
+        native_dnd = _native_dnd_probe(session)
+        for attempt in range(3):
+            if native_dnd:
+                note = _eval_dnd(session, source, target)
+            elif attempt != 1:
+                note = _two_phase_drag(session, source, target)
+            else:
+                result = session.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": _match_expression(source, target, mode="click"),
+                        "returnByValue": True,
+                    },
+                )
+                raw = str((result.get("result") or {}).get("value") or "not found")
+                planned = _run_plan(session, raw)
+                note = planned[0] if planned else raw
             if not note.startswith("matched"):
                 return note
             time.sleep(0.4)
@@ -1321,17 +1968,31 @@ def _run_one(session: CdpSession, verb: str, argument: str) -> str:
         time.sleep(0.8)
         expression = (
             "(() => {"
-            " const cands = [...document.querySelectorAll('button, [role=\"button\"], input[type=\"submit\"]')]"
-            "   .filter(b => !b.disabled && b.offsetParent !== null);"
-            " const name = (b) => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim();"
-            " const pats = [/submit/i, /check answer|verify/i, /^high$/i, /^medium$/i, /^low$/i, /confidence/i, /next/i, /continue|proceed|complete|finish/i];"
-            " for (const p of pats) {"
-            "   const b = cands.find(el => p.test(name(el)));"
-            "   if (b) {"
-            "     b.scrollIntoView({block: 'center', inline: 'center'});"
-            "     const r = b.getBoundingClientRect();"
-            "     return JSON.stringify({plan: [{act: 'click', x: r.left + r.width / 2, y: r.top + r.height / 2}], result: 'advanced: ' + name(b)});"
+            f" const wanted = {json.dumps(argument.casefold())};"
+            + _DOC_TREE_JS +
+            " const cands = [];"
+            " for (const d of docs) {"
+            "   for (const b of d.doc.querySelectorAll('button, [role=\"button\"], input[type=\"submit\"]')) {"
+            "     if (!b.disabled && b.getClientRects().length && (b.ownerDocument.defaultView || window).getComputedStyle(b).visibility !== 'hidden') cands.push({el: b, d});"
             "   }"
+            " }"
+            " const name = (b) => (b.innerText || b.value || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();"
+            " const hit = (c) => {"
+            "   c.el.scrollIntoView({block: 'center', inline: 'center'});"
+            "   const r = c.el.getBoundingClientRect();"
+            "   return JSON.stringify({plan: [{act: 'click', x: c.d.ox + r.left + r.width / 2, y: c.d.oy + r.top + r.height / 2}], result: 'advanced: ' + name(c.el)});"
+            " };"
+            " if (wanted) {"
+            "   const c = cands.find(x => name(x.el).toLowerCase().includes(wanted));"
+            "   if (c) return hit(c);"
+            " }"
+            # Check/verify the current answer before moving on. A bare advance
+            # must never fire a whole-assignment submit - the model can still
+            # name one explicitly (advance: submit) if it truly means it.
+            " const pats = [/^high$/i, /^medium$/i, /^low$/i, /confidence/i, /check|verify|confirm/i, /next|continue|proceed/i];"
+            " for (const p of pats) {"
+            "   const c = cands.find(x => p.test(name(x.el)) && !/time\\s*check/i.test(name(x.el)));"
+            "   if (c) return hit(c);"
             " }"
             " return 'nothing to advance';"
             "})()"
@@ -1346,14 +2007,18 @@ def _run_one(session: CdpSession, verb: str, argument: str) -> str:
             "(() => {"
             f" const needle = {json.dumps(label.casefold())};"
             " if (!needle) return 'missing label';"
-            " const nodes = document.querySelectorAll('a,button,input,textarea,select,label,[role=\"button\"],[role=\"link\"]');"
-            " for (const node of nodes) {"
-            "   const name = (node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('placeholder') || '').trim().toLowerCase();"
-            "   if (name.includes(needle)) {"
-            "     window.__agentHoyField = node;"
-            "     node.scrollIntoView({block: 'center', inline: 'center'});"
-            "     const r = node.getBoundingClientRect();"
-            "     return JSON.stringify({plan: [{act: 'click', x: r.left + r.width / 2, y: r.top + r.height / 2}], result: 'clicked'});"
+            + _DOC_TREE_JS +
+            " for (const d of docs) {"
+            "   const nodes = d.doc.querySelectorAll('a,button,input,textarea,select,label,[role=\"button\"],[role=\"link\"]');"
+            "   for (const node of nodes) {"
+            "     if (!node.getClientRects().length || (node.ownerDocument.defaultView || window).getComputedStyle(node).visibility === 'hidden') continue;"
+            "     const name = (node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().toLowerCase();"
+            "     if (name.includes(needle)) {"
+            "       window.__agentHoyField = node;"
+            "       node.scrollIntoView({block: 'center', inline: 'center'});"
+            "       const r = node.getBoundingClientRect();"
+            "       return JSON.stringify({plan: [{act: 'click', x: d.ox + r.left + r.width / 2, y: d.oy + r.top + r.height / 2}], result: 'clicked'});"
+            "     }"
             "   }"
             " }"
             " return 'not found';"
