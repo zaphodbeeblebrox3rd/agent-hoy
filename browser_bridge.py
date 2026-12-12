@@ -1260,6 +1260,32 @@ def _choose_expression(anchor: str, answer: str, call_id: str = "") -> str:
     const selects = nodes(doc, 'select').filter((select) =>
       [...select.options].some((option) => norm(option.text) === answer)
     );
+    // Matching-widget rows (LI.answer--matching-wrap): each row's own label
+    // (like an element symbol) names its select exactly - a short anchor like
+    // "C" is meaningless in general preceding text but exact here.
+    const matchRows = nodes(doc, '.answer--matching-wrap');
+    if (anchor && matchRows.length) {
+      const rowLabel = (r) => {
+        const lab = r.querySelector('.option-container');
+        return norm(lab ? lab.innerText : '');
+      };
+      const row = matchRows.find((r) => rowLabel(r) === anchor)
+        || matchRows.find((r) => {
+          const t = rowLabel(r);
+          return t.length > 0 && (t.startsWith(anchor) || anchor.startsWith(t));
+        });
+      const sel = row && row.querySelector('select');
+      if (sel && selects.includes(sel)) {
+        const opt = [...sel.options].find((item) => norm(item.text) === answer);
+        if (!opt) return 'refused';
+        opt.selected = true;
+        sel.value = opt.value;
+        sel.dispatchEvent(new Event('input', {bubbles: true}));
+        sel.dispatchEvent(new Event('change', {bubbles: true}));
+        return 'chose ' + answer;
+      }
+      return '';
+    }
     const pool = anchor ? selects.filter(inScope) : selects;
     if (!anchor && pool.length > 1) return 'need a sentence';
     if (!pool.length) return '';

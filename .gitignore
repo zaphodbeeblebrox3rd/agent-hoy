@@ -14,6 +14,8 @@ training/
 output/
 # Per-day session logs
 transcripts/
+# study_runner.py per-turn page dumps and screenshots
+runner_pages/
 # Local config overrides (shipped defaults are conf/*.conf.example)
 conf/*.conf
 .install-profile
