@@ -8,7 +8,7 @@ challenges, and command examples.
 """
 
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import filedialog, ttk, scrolledtext, messagebox
 import speech_recognition as sr
 import threading
 import queue
@@ -20,22 +20,69 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Tuple, Optional
 import requests
+import shutil
 import os
 from datetime import datetime, timedelta
 
 from assist_mode import (
     ASSIST_MODES_ENABLED,
+    NON_IT_ENABLED,
+    RAPID_FIRE_ENABLED,
+    RAPID_FIRE_MAX_OUTPUT_TOKENS,
+    RAPID_NEEDS_CAPTURE,
+    DIALOGUE_TURNS,
     GUIDE_TRANSCRIPT_CHARS,
+    REUSE_UNCHANGED_PAGE,
+    SCREEN_CAPTURE_DIRECT,
     VISION_CHOICES,
     VISION_OFF,
     VISION_SCREEN,
     AssistSettings,
     captures,
+    format_recent_turns,
+    capture_identity,
+    followup_capture,
+    general_mode,
     guide_active,
+    rapid_fire_mode,
+    rapid_reply,
+    skips_topic_path,
+    guide_instructions,
+    guide_send_plan,
+    page_key,
     load_assist_settings,
     save_assist_settings,
     speaks,
 )
+from browser_bridge import (
+    BROWSER_CONTROL_ENABLED,
+    adjust_actions_for_feedback,
+    browser_actions_allowed,
+    burned_choices,
+    debuggable_browser_window_ids,
+    entry_arguments,
+    feedback_state,
+    look_at_browser,
+    question_key,
+    run_actions,
+    wrong_choices_note,
+)
+from file_exchange import (
+    FILE_EXCHANGE_ENABLED,
+    MAX_ATTACHED_FILES,
+    format_attached_context,
+    load_context_file,
+    write_output_files,
+)
+from memory_store import (
+    MAX_MEMORY_LINE_CHARS,
+    MEMORY_ENABLED,
+    load_memory,
+    remember,
+    split_guide_reply,
+    visible_reply,
+)
+from metrics import TurnTimer
 from config_loader import (
     load_question_patterns,
     load_question_type_patterns,
@@ -57,7 +104,8 @@ from transcription_config import (
     WHISPER_BEAM_SIZE,
     WHISPER_CONDITION_ON_PREVIOUS,
     WHISPER_FAST_MODE,
-    WHISPER_INITIAL_PROMPT,
+    transcript_is_prompt_echo,
+    whisper_initial_prompt,
     WHISPER_LANGUAGE,
     WHISPER_SAMPLE_RATE,
     get_whisper_model,
@@ -65,23 +113,176 @@ from transcription_config import (
     should_prefer_whisper,
 )
 
+# Rollback: set False to leave the reader parked instead of following new text.
+LIVE_SCROLL_DEFAULT = True
+# Rollback: set False to send how-to and definition questions through the troubleshooting essay.
+DIRECT_HOWTO_ANSWERS = True
+# Rollback: set True to paste a topic boot process into the pane for every question.
+ALWAYS_SHOW_BOOT_PROCESS = False
+# Rollback: set False to leave the training window behind whatever else is open.
+TRAINING_WINDOW_ONTOP = True
+# Rollback: set False to keep the top pane as Live Transcription without typed entry.
+USER_ENTRY_ENABLED = True
+# Rollback: set False to stop writing transcripts/YYYY-MM-DD.log.
+SESSION_LOG_ENABLED = True
+SESSION_LOG_DIR = "transcripts"
+
+# Auto-advance: hands-free turns while the attached tab keeps taking actions.
+AUTO_ADVANCE_MS = 2500
+AUTO_ADVANCE_MAX = 40
+# Consecutive auto turns on an unchanged page before the loop stops itself.
+AUTO_STALL_MAX = 3
+CREDITS_POLL_MS = 120_000
+AUTO_ADVANCE_UTTERANCE = (
+    "Continue on the page. When a question is shown, answer it and press the page's "
+    "check or submit control (such as 'Check my work'). "
+    "When answer feedback shows the answer was correct, click the next control to move on. "
+    "When feedback shows the answer was incorrect, click Return to Question and pick a different answer."
+)
+_AUTO_STOP_RE = re.compile(
+    r"\b(stop|hang on|hold on|wait|pause|give me (a|one) (sec|second|moment)|"
+    r"one (sec|second|moment))\b",
+    re.IGNORECASE,
+)
+_AUTO_RESUME_RE = re.compile(
+    r"\b(go ahead|continue|resume|keep going|carry on|proceed|start again)\b",
+    re.IGNORECASE,
+)
+_AUTO_NEG_STOP_RE = re.compile(
+    r"\b(don't|do not|dont|never)\s+(stop|pause|wait)\b",
+    re.IGNORECASE,
+)
+
+# Rollback: set False to ignore the external trigger file.
+EXTERNAL_TRIGGER_ENABLED = True
+# Drop an utterance into this file (repo dir) to fire a guide turn hands-free.
+TRIGGER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guide_trigger.txt")
+
+
+def log_session_line(role: str, text: str) -> None:
+    """Append one entry to today's session log. Never raises."""
+    cleaned = " ".join((text or "").split())
+    if not SESSION_LOG_ENABLED or not cleaned:
+        return
+    try:
+        os.makedirs(SESSION_LOG_DIR, exist_ok=True)
+        now = datetime.now()
+        path = os.path.join(SESSION_LOG_DIR, now.strftime("%Y-%m-%d") + ".log")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"[{now.strftime('%H:%M:%S')}] {role}: {cleaned}\n")
+    except OSError as exc:
+        print(f"Could not write session log: {exc}")
+
+
+def _utterance_is_repetition(text: str) -> bool:
+    """A hallucinated run of one repeated token is not worth a model call."""
+    words = re.findall(r"[a-z0-9]+", (text or "").casefold())
+    return len(words) >= 8 and len(set(words)) <= 2
+
+
+def analysis_continues(previous: str, current: str) -> bool:
+    """True when current is the same answer growing, not a new one.
+
+    Streaming sends a longer copy of the same reply. A later utterance must
+    be kept below it instead of replacing it.
+    """
+    previous_text = (previous or "").strip()
+    current_text = (current or "").strip()
+    if not previous_text or not current_text:
+        return False
+    if current_text == previous_text or current_text.startswith(previous_text):
+        return True
+    shorter_tail = previous_text.startswith(current_text) and len(current_text) >= max(
+        40, int(len(previous_text) * 0.5)
+    )
+    return shorter_tail
+
+
+_HOWTO_RE = re.compile(r"\b(how do i|how can i|how to|how would i)\b", re.IGNORECASE)
+_EXPLAIN_RE = re.compile(
+    r"\b(what does|what is|what are|what's the difference|what is the difference|why would|why is|why do|why does)\b",
+    re.IGNORECASE,
+)
+_FAILURE_RE = re.compile(
+    r"\b(error|fail|failed|broken|crash|crashed|hung|hanging|timeout)\b|not working|does not work|doesn't work",
+    re.IGNORECASE,
+)
+
+
+def _direct_question(text: str, pattern: re.Pattern[str]) -> bool:
+    if not DIRECT_HOWTO_ANSWERS:
+        return False
+    lowered = text or ""
+    if _FAILURE_RE.search(lowered):
+        return False
+    return pattern.search(lowered) is not None
+
+
+def is_direct_howto(text: str) -> bool:
+    """A how-to that is not reporting a failure. Those get a short answer."""
+    return _direct_question(text, _HOWTO_RE)
+
+
+def is_direct_explanation(text: str) -> bool:
+    """A definition or why question that is not reporting a failure."""
+    return _direct_question(text, _EXPLAIN_RE)
+
+
+def keyboard_entry_allowed(
+    transcription_on: bool,
+    listening: bool,
+    paused: bool,
+    speech_active: bool,
+) -> bool:
+    """Typed entry is on unless transcription is actively listening.
+
+    Speech playback pauses the mic on its own. That pause is not a typing pause.
+    """
+    if not USER_ENTRY_ENABLED:
+        return False
+    if not transcription_on:
+        return True
+    if not listening:
+        return True
+    return bool(paused and not speech_active)
+
+
 # OpenAI integration
 from image_payload import prepare_encoded
 from openai_config import (
     AVAILABLE_MODELS,
+    GROK_MAX_REASONING_EFFORT,
     MODEL_ID_BY_LABEL,
     REASONING_EFFORT_LEVELS,
     SHOW_EFFORT_SLIDER,
+    is_grok_model,
+    is_lmstudio_model,
     openai_config,
+    provider_label,
     reasoning_effort_index,
     reasoning_effort_label,
     save_persisted_model,
     save_persisted_reasoning_effort,
 )
-from screen_capture import capture_frame, foreign_window_id
-from voice_output import play_wav_bytes, synthesize_speech
+from screen_capture import capture_frame, capture_window_by_id, foreign_window_id
+from screen_ocr import ocr_png
+from train_mode import (
+    STABLE_SECONDS,
+    evaluate_session,
+    parse_train_args,
+    render_session_report,
+    run_training,
+)
+from voice_output import (
+    PART_PAUSE_SECONDS,
+    TTS_USES_OPENAI,
+    play_wav_bytes,
+    speech_parts,
+    synthesize_speech,
+    wait_between_parts,
+)
 try:
-    from openai_integration import openai_analyzer
+    from openai_integration import fetch_credit_balance, openai_analyzer, reply_is_error
     OPENAI_AVAILABLE = True
 except ImportError:
     print("OpenAI integration not available - using template fallback")
@@ -170,6 +371,24 @@ class SpeechTranscriptionApp:
         self._speech_generation = 0
         self._resume_after_speech = False
         self._guide_cursor = 0
+        self._guide_page_key = ""
+        self._guide_utterance = ""
+        self._last_guide_spoken = ""
+        self._auto_count = 0
+        self._auto_stall = 0
+        self._auto_stall_key = ""
+        self._auto_advance_on = False
+        self._auto_hold = False
+        self._awaiting_feedback = False
+        self._pending_choices = []
+        self._wrong_map = {}
+        self._last_action_note = ""
+        self._dialogue = []
+        self._dialogue_lock = threading.Lock()
+        self._attached_blocks = []
+        self._attached_names = []
+        self._attached_lock = threading.Lock()
+        self._output_files = []
         self._shared_window_id = None
         self._guide_exclude_id = None
         self._guide_logical_screen = None
@@ -310,6 +529,7 @@ class SpeechTranscriptionApp:
             if OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available()
             else "disabled",
             width=22,
+            height=len(AVAILABLE_MODELS),
         )
         self.model_combo.pack(side=tk.LEFT, padx=(5, 0))
         self.model_combo.bind("<<ComboboxSelected>>", self.on_model_selected)
@@ -357,6 +577,9 @@ class SpeechTranscriptionApp:
         self.voice_assist = tk.BooleanVar(value=settings.voice)
         self.vision_mode = tk.StringVar(value=settings.vision)
         self.mode_row = None
+        self.browser_control = tk.BooleanVar(
+            value=settings.browser_control and BROWSER_CONTROL_ENABLED
+        )
         if ASSIST_MODES_ENABLED:
             self.mode_row = ttk.Frame(self.toolbar_body)
             self.mode_row.pack(fill=tk.X, pady=(0, 5))
@@ -381,6 +604,37 @@ class SpeechTranscriptionApp:
                     variable=self.vision_mode,
                     command=self.on_assist_changed,
                 ).pack(side=tk.LEFT, padx=(0, 12))
+            if BROWSER_CONTROL_ENABLED:
+                ttk.Checkbutton(
+                    self.mode_row,
+                    text="Control browser",
+                    variable=self.browser_control,
+                    command=self.on_assist_changed,
+                ).pack(side=tk.LEFT, padx=(4, 0))
+            if NON_IT_ENABLED:
+                self.non_it_mode = tk.BooleanVar(value=settings.non_it)
+                ttk.Checkbutton(
+                    self.mode_row,
+                    text="Non-IT",
+                    variable=self.non_it_mode,
+                    command=self.on_assist_changed,
+                ).pack(side=tk.LEFT, padx=(12, 0))
+            if RAPID_FIRE_ENABLED:
+                self.rapid_fire_mode = tk.BooleanVar(value=settings.rapid_fire)
+                ttk.Checkbutton(
+                    self.mode_row,
+                    text="Rapid fire",
+                    variable=self.rapid_fire_mode,
+                    command=self.on_assist_changed,
+                ).pack(side=tk.LEFT, padx=(12, 0))
+            if BROWSER_CONTROL_ENABLED:
+                self.auto_advance = tk.BooleanVar(value=settings.auto_advance)
+                ttk.Checkbutton(
+                    self.mode_row,
+                    text="Auto-advance",
+                    variable=self.auto_advance,
+                    command=self.on_assist_changed,
+                ).pack(side=tk.LEFT, padx=(12, 0))
 
         # Second row - Status labels and settings
         bottom_row = ttk.Frame(self.toolbar_body)
@@ -402,7 +656,37 @@ class SpeechTranscriptionApp:
             command=self.on_ai_toggle
         )
         self.ai_checkbox.pack(side=tk.LEFT, padx=(0, 20))
+        self.live_scroll = tk.BooleanVar(value=LIVE_SCROLL_DEFAULT)
+        self.live_scroll_button = ttk.Checkbutton(
+            bottom_row,
+            text="Live scroll",
+            variable=self.live_scroll,
+            command=self.on_live_scroll_toggled,
+        )
+        self.live_scroll_button.pack(side=tk.LEFT, padx=(0, 20))
 
+        if FILE_EXCHANGE_ENABLED:
+            self.add_files_button = ttk.Button(
+                bottom_row,
+                text="Add files",
+                command=self.add_context_files,
+            )
+            self.add_files_button.pack(side=tk.LEFT, padx=(0, 8))
+            self.clear_files_button = ttk.Button(
+                bottom_row,
+                text="Clear files",
+                command=self.clear_context_files,
+            )
+            self.clear_files_button.pack(side=tk.LEFT, padx=(0, 8))
+            self.download_button = ttk.Button(
+                bottom_row,
+                text="Download",
+                command=self.download_output_file,
+                state=tk.DISABLED,
+            )
+            self.download_button.pack(side=tk.LEFT, padx=(0, 8))
+            self.files_label = ttk.Label(bottom_row, text="Files: none")
+            self.files_label.pack(side=tk.LEFT, padx=(0, 20))
         # OpenAI status indicator
         self.openai_status_label = ttk.Label(bottom_row, text=self._openai_status_text())
         self.openai_status_label.pack(side=tk.LEFT, padx=(0, 20))
@@ -411,7 +695,8 @@ class SpeechTranscriptionApp:
         self.session_cost = 0.0
         self.cost_label = ttk.Label(bottom_row, text="Session Cost: $0.00")
         self.cost_label.pack(side=tk.LEFT, padx=(0, 20))
-
+        self.credits_label = ttk.Label(bottom_row, text="Credits: …")
+        self.credits_label.pack(side=tk.LEFT, padx=(0, 20))
         # API call tracking
         self.api_call_count = 0
         self.api_counter_label = ttk.Label(bottom_row, text="API Calls: 0")
@@ -432,19 +717,25 @@ class SpeechTranscriptionApp:
         self.paned_window = ttk.PanedWindow(main_frame, orient=tk.VERTICAL)
         self.paned_window.grid(row=1, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S))
         
-        # Top pane - Transcription display
-        transcription_frame = ttk.LabelFrame(self.paned_window, text="Live Transcription", padding="5")
-        self.paned_window.add(transcription_frame, weight=1)
-        transcription_frame.columnconfigure(0, weight=1)
-        transcription_frame.rowconfigure(0, weight=1)
+        # Top pane - spoken transcript, or typed entry when the mic is not taking it
+        entry_title = "User Entry" if USER_ENTRY_ENABLED else "Live Transcription"
+        self.user_entry_frame = ttk.LabelFrame(self.paned_window, text=entry_title, padding="5")
+        self.paned_window.add(self.user_entry_frame, weight=1)
+        self.user_entry_frame.columnconfigure(0, weight=1)
+        self.user_entry_frame.rowconfigure(0, weight=1)
         
         self.transcription_text = scrolledtext.ScrolledText(
-            transcription_frame, 
+            self.user_entry_frame, 
             wrap=tk.WORD, 
             height=15,
             font=("Arial", self.current_font_size)
         )
         self.transcription_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        self._keyboard_entry_on = False
+        self._ensure_entry_mark()
+        self.transcription_text.bind("<KeyPress>", self._on_user_entry_key)
+        self.transcription_text.bind("<<Paste>>", self._on_user_entry_paste)
+        self._sync_user_entry_mode()
         
         # Bottom pane - Split into topic explanation and AI output
         bottom_frame = ttk.Frame(self.paned_window)
@@ -483,6 +774,8 @@ class SpeechTranscriptionApp:
             state=tk.DISABLED
         )
         self.topic_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        for pane in (self.transcription_text, self.ai_text, self.topic_text):
+            self._bind_scroll_wheel(pane)
         
         # Bind click events to transcription text
         self.transcription_text.bind("<Button-1>", self.on_text_click)
@@ -499,7 +792,31 @@ class SpeechTranscriptionApp:
         
         # Restore saved pane positions after a short delay
         self.root.after(100, self.restore_pane_positions)
-        
+
+        # Poll for an externally dropped trigger file (used by Devin/automation
+        # to inject an utterance like "proceed" without speech or clicking).
+        if EXTERNAL_TRIGGER_ENABLED:
+            self.root.after(1000, self._poll_external_trigger)
+        self.root.after(2000, self._poll_credits)
+
+    def _poll_external_trigger(self):
+        """Consume TRIGGER_FILE as an injected user utterance, then reschedule."""
+        try:
+            if os.path.exists(TRIGGER_FILE):
+                try:
+                    with open(TRIGGER_FILE, "r", encoding="utf-8") as handle:
+                        text = handle.read().strip()
+                    os.remove(TRIGGER_FILE)
+                except OSError:
+                    text = ""
+                if text:
+                    self.current_transcription += " " + text + " "
+                    log_session_line("User", text)
+                    self.last_speech_time = 0
+                    self.schedule_delayed_analysis()
+        finally:
+            self.root.after(1000, self._poll_external_trigger)
+
     def setup_caching(self):
         """Initialize caching system"""
         try:
@@ -601,7 +918,7 @@ class SpeechTranscriptionApp:
         self.pause_button.config(text="Pause Listening", state=tk.NORMAL)
         self.status_label.config(text="Status: Listening...")
         self._sync_collapsed_toolbar_controls()
-
+        self._sync_user_entry_mode()
         # Start background thread for speech recognition
         self.listen_thread = threading.Thread(target=self.listen_continuously, daemon=True)
         self.listen_thread.start()
@@ -617,17 +934,27 @@ class SpeechTranscriptionApp:
         self.pause_button.config(text="Pause Listening", state=tk.DISABLED)
         self.status_label.config(text="Status: Stopped")
         self._sync_collapsed_toolbar_controls()
+        self._sync_user_entry_mode(focus=True)
         print("Stopped listening for speech")
     
-    def _make_ai_stream_callback(self, source="analysis"):
-        """Return a callback that streams partial AI text to the UI thread."""
+    def _make_ai_stream_callback(self, source="analysis", hide_blocks=False, rapid=False):
+        """Return a callback that streams partial AI text into one pane block."""
+        block_id = f"{source}{time.time_ns()}"
+
         def callback(partial_text):
+            content = visible_reply(partial_text) if hide_blocks else partial_text
+            if rapid:
+                content = rapid_reply(content)
+            if hide_blocks and not str(content).strip():
+                return
             self.root.after(
                 0,
-                lambda content=partial_text, section=source: self.show_ai_analysis(
-                    content, source=section
+                lambda content=content, section=source, block=block_id: self.show_ai_analysis(
+                    content, source=section, block_id=block
                 ),
             )
+
+        callback.block_id = block_id
         return callback
     
     def pause_listening(self):
@@ -639,6 +966,7 @@ class SpeechTranscriptionApp:
             self.pause_button.config(text="Resume Listening")
             self.status_label.config(text="Status: Paused (AI analysis continues)")
             self._sync_collapsed_toolbar_controls()
+            self._sync_user_entry_mode(focus=True)
             print("Paused listening - discarding in-flight speech recognition")
 
     def resume_listening(self):
@@ -649,6 +977,7 @@ class SpeechTranscriptionApp:
             self.pause_button.config(text="Pause Listening")
             self.status_label.config(text="Status: Listening...")
             self._sync_collapsed_toolbar_controls()
+            self._sync_user_entry_mode()
             print("Resumed listening...")
     
     def listen_continuously(self):
@@ -792,19 +1121,28 @@ class SpeechTranscriptionApp:
         )
 
     def _apply_transcription_if_current(self, generation: int, text: str):
-        if self._should_apply_recognition(generation) and text.strip():
-            self.update_transcription(text)
+        if not self._should_apply_recognition(generation) or not text.strip():
+            return
+        if hasattr(self, "transcription_assist") and not self.transcription_assist.get():
+            return
+        self.update_transcription(text)
 
     def _recognize_google(self, audio) -> str:
         if not self.check_flac_availability():
             return ""
 
-        text = self.recognizer.recognize_google(
-            audio,
-            language="en-US",
-            show_all=False,
-            with_confidence=False,
-        )
+        timer = TurnTimer("transcribe")
+        timer.start("google")
+        try:
+            text = self.recognizer.recognize_google(
+                audio,
+                language="en-US",
+                show_all=False,
+                with_confidence=False,
+            )
+        finally:
+            timer.stop()
+            timer.finish()
         return self.correct_transcription_errors(text.strip())
 
     def _normalize_transcription_text(self, full_transcription: str) -> str:
@@ -866,11 +1204,16 @@ class SpeechTranscriptionApp:
             )
             return True
 
-        ai_content = self.generate_contextual_ai_analysis(
+        ai_content, block_id = self.generate_contextual_ai_analysis(
             category, explanation, full_transcription, keyword
         )
-        self.root.after(0, lambda ai=ai_content: self.show_ai_analysis(ai))
-        self.root.after(0, lambda cat=category: self.show_topic_explanation(cat))
+        self.root.after(
+            0,
+            lambda ai=ai_content, block=block_id: self.show_ai_analysis(ai, block_id=block),
+        )
+        self.root.after(
+            0, lambda cat=category: self.show_topic_explanation(cat, with_ai=False)
+        )
         self.last_ai_analysis_time = time.time()
         self.last_analyzed_transcription = full_transcription
         print(f"AI analysis triggered for keyword '{keyword}' in category '{category}'")
@@ -1005,27 +1348,34 @@ class SpeechTranscriptionApp:
 
             audio_array = self._resample_audio(audio_array, sample_rate)
 
-            prompt = WHISPER_INITIAL_PROMPT
-            if WHISPER_CONDITION_ON_PREVIOUS and self.last_whisper_text:
-                prompt = f"{WHISPER_INITIAL_PROMPT} Previous text: {self.last_whisper_text[-120:]}"
+            prompt = whisper_initial_prompt(skips_topic_path(self._current_assist()))
+            if prompt and WHISPER_CONDITION_ON_PREVIOUS and self.last_whisper_text:
+                prompt = f"{prompt} Previous text: {self.last_whisper_text[-120:]}"
 
-            result = self.whisper_model.transcribe(
-                audio_array,
-                language=WHISPER_LANGUAGE,
-                task="transcribe",
-                fp16=self.whisper_fp16,
-                verbose=False,
-                beam_size=WHISPER_BEAM_SIZE,
-                best_of=1,
-                temperature=0,
-                without_timestamps=True,
-                condition_on_previous_text=WHISPER_CONDITION_ON_PREVIOUS,
-                initial_prompt=prompt,
-            )
+            timer = TurnTimer("transcribe")
+            timer.start("whisper")
+            try:
+                result = self.whisper_model.transcribe(
+                    audio_array,
+                    language=WHISPER_LANGUAGE,
+                    task="transcribe",
+                    fp16=self.whisper_fp16,
+                    verbose=False,
+                    beam_size=WHISPER_BEAM_SIZE,
+                    best_of=1,
+                    temperature=0,
+                    without_timestamps=True,
+                    condition_on_previous_text=WHISPER_CONDITION_ON_PREVIOUS,
+                    initial_prompt=prompt,
+                )
+            finally:
+                seconds = len(audio_array) / WHISPER_SAMPLE_RATE
+                timer.stop(f"{self.whisper_device} audio={seconds:.1f}s")
+                timer.finish()
 
             if result and "text" in result:
                 text = result["text"].strip()
-                if text:
+                if text and not transcript_is_prompt_echo(text):
                     self.last_whisper_text = text
                     return self.correct_transcription_errors(text)
             return ""
@@ -1045,15 +1395,117 @@ class SpeechTranscriptionApp:
         self._verbose(f"Transcription correction - Original: '{text}' -> Corrected: '{corrected_text}'")
         return corrected_text
     
+    def _entry_keyboard_allowed(self) -> bool:
+        transcription_on = True
+        if hasattr(self, "transcription_assist"):
+            transcription_on = bool(self.transcription_assist.get())
+        return keyboard_entry_allowed(
+            transcription_on,
+            self.is_listening,
+            self.is_paused,
+            bool(getattr(self, "_speech_active", False)),
+        )
+
+    def _ensure_entry_mark(self):
+        if "user_entry_end" not in self.transcription_text.mark_names():
+            self.transcription_text.mark_set("user_entry_end", "end-1c")
+        # Left gravity keeps typed characters after the mark, in the draft.
+        self.transcription_text.mark_gravity("user_entry_end", tk.LEFT)
+
+    def _sync_user_entry_mode(self, focus: bool = False):
+        """Speech owns the pane while transcription is listening. Otherwise typing does."""
+        allowed = self._entry_keyboard_allowed()
+        was = bool(getattr(self, "_keyboard_entry_on", False))
+        if was and not allowed:
+            self._submit_keyboard_entry()
+        self._keyboard_entry_on = allowed
+        self._ensure_entry_mark()
+        if allowed and focus and not was:
+            self.transcription_text.focus_set()
+            self.transcription_text.mark_set(tk.INSERT, "end-1c")
+
+    def _submit_keyboard_entry(self):
+        """Send the typed draft through the same path as a spoken line."""
+        if not hasattr(self, "transcription_text"):
+            return
+        self._ensure_entry_mark()
+        raw = self.transcription_text.get("user_entry_end", "end-1c")
+        draft = raw.strip()
+        if not draft:
+            if raw:
+                self.transcription_text.delete("user_entry_end", "end-1c")
+            return
+        self.transcription_text.delete("user_entry_end", "end-1c")
+        self.update_transcription(draft)
+
+    def _draft_edit_ok(self) -> bool:
+        mark = "user_entry_end"
+        if mark not in self.transcription_text.mark_names():
+            return True
+        try:
+            if self.transcription_text.tag_ranges("sel"):
+                if self.transcription_text.compare("sel.first", "<", mark):
+                    return False
+            return bool(self.transcription_text.compare(tk.INSERT, ">=", mark))
+        except tk.TclError:
+            return True
+
+    def _move_insert_to_draft(self):
+        self._ensure_entry_mark()
+        self.transcription_text.mark_set(tk.INSERT, "end-1c")
+        try:
+            self.transcription_text.tag_remove("sel", "1.0", tk.END)
+        except tk.TclError:
+            pass
+
+    def _on_user_entry_key(self, event):
+        if not USER_ENTRY_ENABLED:
+            return None
+        shifted = bool(event.state & 0x1)
+        if event.keysym == "Return" and not shifted:
+            if self._entry_keyboard_allowed():
+                self._submit_keyboard_entry()
+            return "break"
+        if not self._entry_keyboard_allowed():
+            if event.state & 0x4 and event.keysym.lower() in ("c", "a"):
+                return None
+            if event.keysym in (
+                "Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next",
+                "Shift_L", "Shift_R", "Control_L", "Control_R",
+            ):
+                return None
+            return "break"
+        if event.state & 0x4 and event.keysym.lower() == "v":
+            if not self._draft_edit_ok():
+                self._move_insert_to_draft()
+            return None
+        if event.keysym in ("BackSpace", "Delete") and not self._draft_edit_ok():
+            return "break"
+        if not self._draft_edit_ok():
+            self._move_insert_to_draft()
+        return None
+
+    def _on_user_entry_paste(self, _event):
+        if not USER_ENTRY_ENABLED:
+            return None
+        if not self._entry_keyboard_allowed():
+            return "break"
+        if not self._draft_edit_ok():
+            self._move_insert_to_draft()
+        return None
+
     def update_transcription(self, text):
         """Update the transcription display with new text"""
         # Append new text with timestamp
         timestamp = time.strftime("%H:%M:%S")
         formatted_text = f"[{timestamp}] {text}\n"
         
-        # Insert at end and scroll to bottom
-        self.transcription_text.insert(tk.END, formatted_text)
-        self.transcription_text.see(tk.END)
+        # Keep a typed draft after the committed transcript.
+        self._ensure_entry_mark()
+        self.transcription_text.mark_gravity("user_entry_end", tk.RIGHT)
+        self.transcription_text.insert("user_entry_end", formatted_text)
+        self.transcription_text.mark_gravity("user_entry_end", tk.LEFT)
+        self._follow_live(self.transcription_text)
         
         # Check for questions and provide troubleshooting suggestions
         # Run this asynchronously to not block transcription
@@ -1086,6 +1538,7 @@ class SpeechTranscriptionApp:
 
         # Update current transcription
         self.current_transcription += text + " "
+        log_session_line("User", text)
     
     def schedule_delayed_analysis(self):
         """Schedule AI analysis after question completion timeout"""
@@ -1095,10 +1548,11 @@ class SpeechTranscriptionApp:
             if current_time - self.last_speech_time >= self.question_completion_timeout:
                 self._verbose("Question completion detected, scheduling AI analysis...")
                 settings = self._current_assist()
-                if settings.transcription:
+                if settings.transcription and not skips_topic_path(settings):
+                    full_transcription = self.transcription_text.get("1.0", tk.END).strip()
                     threading.Thread(
                         target=self.check_and_analyze_keywords_throttled,
-                        args=("",),
+                        args=("", full_transcription),
                         daemon=True,
                     ).start()
                 if guide_active(settings):
@@ -1131,7 +1585,10 @@ class SpeechTranscriptionApp:
     def check_questions_async(self, text):
         """Asynchronously check for questions without blocking transcription"""
         try:
-            if self.detect_question(text) and self._current_assist().transcription:
+            settings = self._current_assist()
+            if skips_topic_path(settings):
+                return
+            if self.detect_question(text) and settings.transcription:
                 self.provide_troubleshooting_suggestions(text)
         except Exception as e:
             print(f"Error in async question checking: {e}")
@@ -1139,6 +1596,8 @@ class SpeechTranscriptionApp:
     def highlight_keywords(self):
         """Highlight detected keywords in the transcription (debounced, UI thread only)."""
         self._highlight_debounce_id = None
+        if skips_topic_path(self._current_assist()):
+            return
         try:
             tags_to_remove = [
                 tag for tag in self.transcription_text.tag_names()
@@ -1282,7 +1741,19 @@ class SpeechTranscriptionApp:
             pass
 
     def _openai_status_text(self) -> str:
-        if OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available():
+        if is_lmstudio_model(openai_config.model):
+            loaded = getattr(openai_analyzer, "_lmstudio_loaded_id", None) if openai_analyzer else None
+            if loaded:
+                return f"LM Studio: {loaded}"
+            return "LM Studio: start server and load a model"
+        if is_grok_model(openai_config.model):
+            if openai_config.xai_is_configured():
+                return (
+                    f"Grok: {openai_config.model} "
+                    f"({openai_config.get_reasoning_effort_label()} effort)"
+                )
+            return "Grok: add key to ai_provider_keys.txt"
+        if OPENAI_AVAILABLE and openai_analyzer and openai_config.is_configured():
             if openai_config.is_current_model_reasoning():
                 return (
                     f"OpenAI: {openai_config.model} "
@@ -1292,19 +1763,32 @@ class SpeechTranscriptionApp:
         return "OpenAI: Template Mode"
 
     def _sync_effort_slider_state(self) -> None:
-        """Enable the Effort slider only for reasoning models with OpenAI configured."""
+        """Enable the Effort slider for reasoning models (OpenAI GPT-5/6 and Grok)."""
         if not SHOW_EFFORT_SLIDER or self.effort_scale is None:
             return
 
-        openai_ready = (
-            OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available()
-        )
-        enabled = bool(openai_ready and openai_config.is_current_model_reasoning())
+        if is_grok_model(openai_config.model):
+            provider_ready = bool(
+                OPENAI_AVAILABLE and openai_analyzer and openai_config.xai_is_configured()
+            )
+        else:
+            provider_ready = bool(
+                OPENAI_AVAILABLE and openai_analyzer and openai_config.is_configured()
+            )
+        enabled = bool(provider_ready and openai_config.current_model_supports_effort())
         state = ["!disabled"] if enabled else ["disabled"]
         self.effort_scale.state(state)
+        effective_effort = openai_config.get_effective_reasoning_effort()
+        target_index = reasoning_effort_index(effective_effort)
+        if abs(float(self.effort_scale.get()) - target_index) > 0.01:
+            self._effort_updating = True
+            try:
+                self.effort_scale.set(target_index)
+            finally:
+                self._effort_updating = False
         if self.effort_value_label is not None:
             label = (
-                openai_config.get_reasoning_effort_label()
+                reasoning_effort_label(effective_effort)
                 if enabled
                 else "N/A"
             )
@@ -1315,14 +1799,19 @@ class SpeechTranscriptionApp:
         if not SHOW_EFFORT_SLIDER or self.effort_scale is None or self._effort_updating:
             return
         try:
-            if not openai_config.is_current_model_reasoning():
+            if not openai_config.current_model_supports_effort():
                 self._sync_effort_slider_state()
                 return
 
             raw = float(value if value is not None else self.effort_scale.get())
             index = int(round(raw))
-            index = max(0, min(index, len(REASONING_EFFORT_LEVELS) - 1))
-            # Snap the continuous ttk.Scale to discrete steps.
+            max_index = (
+                reasoning_effort_index(GROK_MAX_REASONING_EFFORT)
+                if is_grok_model(openai_config.model)
+                else len(REASONING_EFFORT_LEVELS) - 1
+            )
+            index = max(0, min(index, max_index))
+            # Snap the continuous ttk.Scale to discrete steps (and cap Grok at high).
             if abs(float(self.effort_scale.get()) - index) > 0.01:
                 self._effort_updating = True
                 try:
@@ -1341,9 +1830,9 @@ class SpeechTranscriptionApp:
             save_persisted_reasoning_effort(effort)
             self.openai_status_label.config(text=self._openai_status_text())
             self.update_ai_status(f"Effort changed to {effort}")
-            print(f"OpenAI reasoning effort set to {effort}")
+            print(f"Reasoning effort set to {effort}")
         except Exception as e:
-            print(f"Error changing OpenAI reasoning effort: {e}")
+            print(f"Error changing reasoning effort: {e}")
 
     def on_model_selected(self, _event=None):
         """Handle model combobox selection."""
@@ -1356,9 +1845,12 @@ class SpeechTranscriptionApp:
 
             openai_config.set_model(model_id)
             save_persisted_model(model_id)
+            if OPENAI_AVAILABLE and openai_analyzer:
+                openai_analyzer._ensure_client()
             self._sync_effort_slider_state()
             self.openai_status_label.config(text=self._openai_status_text())
             self.update_ai_status(f"Model changed to {model_id}")
+            self._refresh_credits()
             print(f"OpenAI model set to {model_id}")
         except Exception as e:
             print(f"Error changing OpenAI model: {e}")
@@ -1391,15 +1883,39 @@ class SpeechTranscriptionApp:
             labels.append("Voice")
         if settings.vision != VISION_OFF:
             labels.append(settings.vision.title())
+        if settings.browser_control:
+            labels.append("Control browser")
+        if general_mode(settings):
+            labels.append("Non-IT")
+        if rapid_fire_mode(settings):
+            labels.append("Rapid fire")
         self.update_ai_status("Assist: " + (", ".join(labels) if labels else "Off"))
+        self._sync_user_entry_mode(focus=True)
 
     def _current_assist(self) -> AssistSettings:
         if not ASSIST_MODES_ENABLED or not hasattr(self, "voice_assist"):
             return AssistSettings()
+        browser_control = False
+        if BROWSER_CONTROL_ENABLED and hasattr(self, "browser_control"):
+            browser_control = bool(self.browser_control.get())
+        non_it = False
+        if NON_IT_ENABLED and hasattr(self, "non_it_mode"):
+            non_it = bool(self.non_it_mode.get())
+        rapid_fire = False
+        if RAPID_FIRE_ENABLED and hasattr(self, "rapid_fire_mode"):
+            rapid_fire = bool(self.rapid_fire_mode.get())
+        auto_advance = False
+        if BROWSER_CONTROL_ENABLED and hasattr(self, "auto_advance"):
+            auto_advance = bool(self.auto_advance.get())
+        self._auto_advance_on = auto_advance
         return AssistSettings(
             bool(self.transcription_assist.get()),
             bool(self.voice_assist.get()),
             self.vision_mode.get(),
+            browser_control,
+            non_it,
+            rapid_fire,
+            auto_advance,
         )
 
     def _on_app_focus_out(self, event):
@@ -1415,9 +1931,10 @@ class SpeechTranscriptionApp:
         if foreign:
             self._shared_window_id = foreign
 
-    def _run_guide_turn(self, snapshot: str):
-        """Look at the latest speech, optionally the screen, then speak one step."""
+    def _run_guide_turn(self, snapshot: str, auto: bool = False):
+        """Talk with the user, using memory, recent turns, and the shared page."""
         acquired = False
+        timer = None
         try:
             settings = getattr(self, "_scheduled_settings", AssistSettings())
             if not guide_active(settings):
@@ -1431,12 +1948,58 @@ class SpeechTranscriptionApp:
                 )
                 return
 
-            new_text = snapshot[self._guide_cursor :].strip()
-            if not new_text:
-                return
+            if auto:
+                if not self._auto_advance_on:
+                    return
+                new_text = AUTO_ADVANCE_UTTERANCE
+            else:
+                self._auto_count = 0
+                self._auto_stall = 0
+                self._auto_stall_key = ""
+                new_text = snapshot[self._guide_cursor :].strip()
+                if not new_text:
+                    return
+                if " ".join(new_text.casefold().split()) == " ".join(
+                    (self._guide_utterance or "").casefold().split()
+                ):
+                    self._guide_cursor = len(snapshot)
+                    return
+                if _utterance_is_repetition(new_text):
+                    self._guide_cursor = len(snapshot)
+                    return
+                lowered_utterance = " ".join(new_text.casefold().split())
+                if _AUTO_RESUME_RE.search(
+                    lowered_utterance
+                ) or _AUTO_NEG_STOP_RE.search(lowered_utterance):
+                    self._auto_hold = False
+                elif _AUTO_STOP_RE.search(lowered_utterance):
+                    self._auto_hold = True
+                    self.root.after(
+                        0,
+                        lambda: self.update_ai_status(
+                            "Auto-advance paused. Say 'go ahead' or 'continue' to resume."
+                        ),
+                    )
+                if self._awaiting_feedback and self._auto_advance_on:
+                    # The agent asked and the user answered - keep the reply as
+                    # context for this and later questions, then continue.
+                    self._awaiting_feedback = False
+                    self._auto_hold = False
+                    try:
+                        remember(
+                            [
+                                "User answered the agent's question: "
+                                + new_text.strip()[:MAX_MEMORY_LINE_CHARS]
+                            ]
+                        )
+                    except OSError:
+                        pass
 
             current_time = time.time()
-            if current_time - self.last_guide_time < self.ai_analysis_throttle_seconds:
+            if (
+                not auto
+                and current_time - self.last_guide_time < self.ai_analysis_throttle_seconds
+            ):
                 return
 
             with self.guide_lock:
@@ -1446,38 +2009,181 @@ class SpeechTranscriptionApp:
                     return
                 self.guide_running = True
                 acquired = True
+            timer = TurnTimer("guide")
 
             self.last_guide_time = current_time
-            prior = snapshot[: self._guide_cursor][-GUIDE_TRANSCRIPT_CHARS:]
             recent = new_text[-GUIDE_TRANSCRIPT_CHARS:]
-            if prior.strip():
-                transcript = f"Earlier:\n{prior.strip()}\n\nJust now:\n{recent}"
-            else:
-                transcript = recent
+            with self._dialogue_lock:
+                history = format_recent_turns(self._dialogue)
+            memory_text = load_memory()
+            attached_text = self.attached_context()
+            allow_actions = browser_actions_allowed(settings.browser_control)
 
             image = None
-            capture_note = "No screenshot. Voice only."
+            page = None
+            page_text = ""
+            screen_text = ""
+            capture_note = "No screenshot. Voice only. No browser tab is attached."
+            capture_metric = "none"
+            screen_direct = settings.vision == VISION_SCREEN and SCREEN_CAPTURE_DIRECT
             if captures(settings):
+                timer.start("capture")
                 self.root.after(0, lambda: self.update_ai_status("Capturing..."))
-                captured = self._capture_for_guide(settings.vision)
-                if captured.png_bytes:
-                    prepared = prepare_encoded(captured.png_bytes, openai_config.model)
-                    image = (prepared.data, prepared.mime, prepared.detail)
-                    resolution = (
-                        "resized to fit the API limit" if prepared.resized else "original resolution"
+                if screen_direct:
+                    captured = self._capture_for_guide(VISION_SCREEN)
+                    page = self._page_for_guide(
+                        openai_config.model,
+                        include_image=not bool(captured.png_bytes),
                     )
-                    capture_note = (
-                        f"{captured.label}, {prepared.width}x{prepared.height}, {resolution}."
-                    )
-                    if captured.window_id:
-                        self._shared_window_id = captured.window_id
-                    print(
-                        f"Captured {captured.label} {prepared.width}x{prepared.height} "
-                        f"resized={prepared.resized} detail={prepared.detail}"
-                    )
+                    if captured.png_bytes:
+                        prepared = prepare_encoded(captured.png_bytes, openai_config.model)
+                        image = (prepared.data, prepared.mime, prepared.detail)
+                        resolution = (
+                            "resized to fit the API limit"
+                            if prepared.resized
+                            else "original resolution"
+                        )
+                        capture_note = (
+                            f"Screen, {prepared.width}x{prepared.height}, {resolution}."
+                        )
+                        capture_metric = f"Screen {prepared.width}x{prepared.height}"
+                        print(
+                            f"Captured Screen {prepared.width}x{prepared.height} "
+                            f"resized={prepared.resized} detail={prepared.detail}"
+                        )
+                    else:
+                        capture_note = f"No screenshot ({captured.error or 'capture failed'})."
+                        capture_metric = "failed"
+                        print(capture_note)
+                    if page and page.attached:
+                        page_text = page.text
+                        capture_metric = f"{capture_metric}+page"
+                        if image is not None:
+                            capture_note = (
+                                f"{capture_note} Page text from the attached browser tab is included."
+                            )
+                            print(f"Attached {page.browser} tab for page text.")
+                        elif page.prepared is not None:
+                            image = (
+                                page.prepared.data,
+                                page.prepared.mime,
+                                page.prepared.detail,
+                            )
+                            capture_metric = (
+                                f"attached {page.prepared.width}x{page.prepared.height}"
+                            )
+                            capture_note = f"{capture_note} {page.status}"
+                            print(page.status)
+                    elif page and page.status and not skips_topic_path(settings) and image is None:
+                        capture_note = f"{capture_note} {page.status}"
+                        print(page.status)
                 else:
-                    capture_note = f"No screenshot ({captured.error or 'capture failed'})."
-                    print(capture_note)
+                    page = self._page_for_guide(openai_config.model)
+                    if page and page.attached:
+                        page_text = page.text
+                        capture_note = page.status
+                        if page.prepared is not None:
+                            image = (page.prepared.data, page.prepared.mime, page.prepared.detail)
+                            capture_metric = (
+                                f"attached {page.prepared.width}x{page.prepared.height}"
+                            )
+                        else:
+                            capture_metric = "attached text"
+                        print(capture_note)
+                if not screen_direct and not (page and page.attached):
+                    if page and page.status and not skips_topic_path(settings):
+                        status_message = page.status
+                        self.root.after(
+                            0,
+                            lambda message=status_message: self.update_ai_status(message),
+                        )
+                        print(status_message)
+                    captured = self._capture_for_guide(settings.vision)
+                    if captured.png_bytes:
+                        prepared = prepare_encoded(captured.png_bytes, openai_config.model)
+                        image = (prepared.data, prepared.mime, prepared.detail)
+                        resolution = (
+                            "resized to fit the API limit"
+                            if prepared.resized
+                            else "original resolution"
+                        )
+                        capture_note = (
+                            f"{captured.label}, {prepared.width}x{prepared.height}, {resolution}."
+                        )
+                        if captured.window_id:
+                            self._shared_window_id = captured.window_id
+                        capture_metric = f"{captured.label} {prepared.width}x{prepared.height}"
+                        print(
+                            f"Captured {captured.label} {prepared.width}x{prepared.height} "
+                            f"resized={prepared.resized} detail={prepared.detail}"
+                        )
+                    else:
+                        capture_note = f"No screenshot ({captured.error or 'capture failed'})."
+                        capture_metric = "failed"
+                        print(capture_note)
+                    if page and page.status and not skips_topic_path(settings):
+                        capture_note = f"{capture_note} {page.status}"
+                    elif not skips_topic_path(settings):
+                        capture_note = f"{capture_note} No browser tab is attached."
+                timer.stop(capture_metric)
+
+            if image is not None:
+                timer.start("ocr")
+                screen_text = ocr_png(image[0])
+                timer.stop(f"chars={len(screen_text)}" if screen_text else "none")
+
+            page_url = page.url if page is not None else ""
+            image_bytes = image[0] if image else None
+            turn_key = capture_identity(
+                page_url,
+                page_text,
+                image_bytes,
+                screen=screen_direct and capture_metric.startswith("Screen"),
+            )
+            same_page = bool(self._guide_page_key) and self._guide_page_key == turn_key
+            if auto:
+                # Stall detection uses stable DOM text when attached; screenshot
+                # pixels always differ slightly so they can never detect a stall.
+                stall_key = (
+                    page_key(page_url, page_text, None)
+                    if page_text.strip()
+                    else turn_key
+                )
+                same_stall = bool(self._auto_stall_key) and self._auto_stall_key == stall_key
+                self._auto_stall = (self._auto_stall + 1) if same_stall else 0
+                self._auto_stall_key = stall_key
+            plan = guide_send_plan(
+                self._guide_page_key,
+                self._guide_utterance,
+                turn_key,
+                recent,
+                image is not None,
+                REUSE_UNCHANGED_PAGE,
+            )
+            if plan == "skip" and not auto:
+                timer.start("model")
+                timer.stop("skipped")
+                self._guide_cursor = len(snapshot)
+                self.root.after(0, lambda: self.update_ai_status("Unchanged, skipped."))
+                return
+            send_image, page_text, capture_note = followup_capture(
+                plan,
+                page_text,
+                capture_note,
+                repeated=same_page,
+            )
+            if not send_image:
+                image = None
+            qkey = question_key(page_text)
+            wrong_known = list(self._wrong_map.get(qkey, []))
+            for burned in burned_choices(page_text):
+                if burned not in wrong_known:
+                    wrong_known.append(burned)
+            tried_note = wrong_choices_note(wrong_known)
+            if tried_note:
+                capture_note = f"{capture_note} {tried_note}"
+            if self._last_action_note:
+                capture_note = f"{capture_note} Results of your last actions: {self._last_action_note[:400]}"
 
             if not (OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available()):
                 self.root.after(
@@ -1488,25 +2194,201 @@ class SpeechTranscriptionApp:
                 )
                 return
 
-            self.root.after(0, lambda: self.update_ai_status("Calling OpenAI..."))
+            calling = f"Calling {provider_label(openai_config.model)}..."
+            self.root.after(0, lambda message=calling: self.update_ai_status(message))
+            rapid = rapid_fire_mode(settings) and (
+                not RAPID_NEEDS_CAPTURE
+                or image is not None
+                or bool(page_text.strip())
+                or bool(screen_text.strip())
+            )
+            guide_stream = self._make_ai_stream_callback(
+                source="guide",
+                hide_blocks=True,
+                rapid=rapid,
+            )
+            timer.start("model")
             ai_content, cost = openai_analyzer.generate_screen_guide(
-                transcript,
+                recent,
                 capture_note,
                 image=image,
-                stream_callback=self._make_ai_stream_callback(source="guide"),
+                stream_callback=guide_stream,
+                history=history,
+                memory="" if rapid else memory_text,
+                page_text=page_text,
+                attached="" if rapid else attached_text,
+                screen_text=screen_text,
+                instructions=guide_instructions(
+                    allow_actions,
+                    False if rapid else MEMORY_ENABLED,
+                    False if rapid else FILE_EXCHANGE_ENABLED,
+                    False if rapid else general_mode(settings),
+                    rapid,
+                ),
+                max_output_tokens=RAPID_FIRE_MAX_OUTPUT_TOKENS if rapid else None,
             )
+            image_note = "image" if image else "text"
+            timer.stop(f"{provider_label(openai_config.model)} {image_note} chars={len(ai_content or '')}")
+            if reply_is_error(ai_content):
+                self._guide_cursor = len(snapshot)
+                message = " ".join((ai_content or "").split())
+                self.root.after(0, lambda m=message: self.update_ai_status(m))
+                return
+            self._guide_page_key = turn_key
+            self._guide_utterance = recent
+            spoken, memories, actions, output_files = split_guide_reply(ai_content)
+            if rapid:
+                spoken = rapid_reply(spoken)
+                memories = []
+                if allow_actions and page is not None and page.attached:
+                    if not actions and spoken and "not sure" not in spoken.casefold():
+                        actions = [
+                            ("choose", line.strip())
+                            for line in spoken.splitlines()
+                            if line.strip()
+                        ]
+            feedback = ""
+            if allow_actions and page is not None and page.attached:
+                feedback = feedback_state(page_text)
+            actions, self._pending_choices, wrong = adjust_actions_for_feedback(
+                feedback,
+                actions,
+                self._pending_choices,
+                wrong_known,
+            )
+            if wrong:
+                self._wrong_map[qkey] = wrong
+            else:
+                self._wrong_map.pop(qkey, None)
+            if (
+                (auto or rapid)
+                and allow_actions
+                and page is not None
+                and page.attached
+                and actions
+                and feedback != "incorrect"
+                and not any(verb in ("advance", "click") for verb, _ in actions)
+            ):
+                actions.append(("advance", ""))
+            entries = entry_arguments(actions)
+            if entries and feedback != "incorrect":
+                self._pending_choices = entries
+            unsure = "not sure" in " ".join(spoken.casefold().split())
+            gave_up = not feedback and len(wrong) >= 3
+            if unsure or gave_up:
+                # Halt and ask instead of guessing or grinding. The reply is
+                # remembered when the user answers (see _awaiting_feedback).
+                self._auto_hold = True
+                self._awaiting_feedback = True
+                actions = []
+                if unsure:
+                    spoken = "I'm not sure about this one. What answer should I use?"
+                else:
+                    tried = "; ".join(wrong[:6]) or "several answers"
+                    spoken = (
+                        f"This one beat me - {tried} were marked incorrect. "
+                        "What should I answer, or say 'next' to move on."
+                    )
+            normalized_spoken = " ".join(spoken.casefold().split())
+            repeated_spoken = (
+                bool(normalized_spoken) and normalized_spoken == self._last_guide_spoken
+            )
+            if not auto and repeated_spoken:
+                self._guide_cursor = len(snapshot)
+                self.root.after(
+                    0, lambda: self.update_ai_status("Same answer as the last turn. Suppressed.")
+                )
+                return
+            if normalized_spoken:
+                self._last_guide_spoken = normalized_spoken
+            announce_spoken = not (auto and repeated_spoken)
+            if announce_spoken:
+                log_session_line("Assistant", spoken)
+            try:
+                remember(memories)
+            except OSError as exc:
+                print(f"Could not save memory: {exc}")
+
+            saved_paths = []
+            try:
+                saved_paths = write_output_files(output_files)
+            except OSError as exc:
+                print(f"Could not save output file: {exc}")
+            if saved_paths:
+                self.root.after(0, lambda paths=list(saved_paths): self._note_output_files(paths))
+
+            action_note = ""
+            if allow_actions and actions:
+                timer.start("actions")
+                if page and page.attached and page.websocket_url:
+                    try:
+                        action_note = run_actions(page.websocket_url, actions)
+                    except Exception as exc:
+                        action_note = f"Browser action failed: {exc}"
+                        print(action_note)
+                else:
+                    action_note = "Browser actions were not run because no page is attached."
+                    if page and page.status:
+                        action_note = f"{action_note} {page.status}"
+                verbs = "+".join(verb for verb, _ in actions)
+                timer.stop(f"{len(actions)} [{verbs}] {action_note[:100]}")
+            else:
+                action_note = ""
+            self._last_action_note = action_note
+            if actions or feedback:
+                verbs = "; ".join(f"{verb}: {arg}" for verb, arg in actions) or "(none)"
+                log_session_line(
+                    "Actions",
+                    f"feedback={feedback or 'none'} | {verbs}"
+                    + (f" -> {action_note}" if action_note else ""),
+                )
+
+            with self._dialogue_lock:
+                self._dialogue.append((recent, spoken))
+                self._dialogue = self._dialogue[-DIALOGUE_TURNS:]
+
             self._guide_cursor = len(snapshot)
+            ran_actions = (
+                bool(actions)
+                and bool(action_note)
+                and "not run" not in action_note
+                and not action_note.startswith("Browser action failed")
+            )
+            if (
+                self._auto_advance_on
+                and not self._auto_hold
+                and allow_actions
+                and page is not None
+                and page.attached
+                and ran_actions
+                and "not sure" not in normalized_spoken
+                and self._auto_count < AUTO_ADVANCE_MAX
+                and self._auto_stall < AUTO_STALL_MAX
+            ):
+                self._auto_count += 1
+                self.root.after(AUTO_ADVANCE_MS, self._auto_continue)
             if cost > 0:
                 self.root.after(0, lambda amount=cost: self.add_to_session_cost(amount))
                 self.root.after(0, self.increment_api_counter)
-            self.root.after(0, lambda: self.update_ai_status("Completed"))
+            if saved_paths:
+                final_status = "Saved " + ", ".join(saved_paths)
+                if action_note:
+                    final_status = f"{final_status}. {action_note}"
+            elif action_note:
+                final_status = action_note
+            elif page and not page.attached and page.status:
+                final_status = page.status
+            else:
+                final_status = "Completed"
+            self.root.after(0, lambda message=final_status: self.update_ai_status(message))
             speak_reply = speaks(settings)
-            self.root.after(
-                0,
-                lambda content=ai_content, speak_reply=speak_reply: self.show_ai_analysis(
-                    content, speak=speak_reply, source="guide"
-                ),
-            )
+            if spoken and announce_spoken:
+                self.root.after(
+                    0,
+                    lambda content=spoken, speak_reply=speak_reply, block=guide_stream.block_id: self.show_ai_analysis(
+                        content, speak=speak_reply, source="guide", block_id=block
+                    ),
+                )
         except Exception as exc:
             print(f"Guide turn failed: {exc}")
             self.root.after(0, lambda: self.update_ai_status("Error"))
@@ -1515,6 +2397,8 @@ class SpeechTranscriptionApp:
                 lambda message=str(exc): self.show_ai_analysis(f"Guide turn failed: {message}"),
             )
         finally:
+            if timer is not None:
+                timer.finish()
             if not acquired:
                 return
             buffered = ""
@@ -1530,6 +2414,62 @@ class SpeechTranscriptionApp:
                     args=(buffered,),
                     daemon=True,
                 ).start()
+
+    def _auto_continue(self):
+        """Fire the next hands-free turn while Auto-advance is still on."""
+        if not self._auto_advance_on or self._auto_hold:
+            return
+        settings = self._current_assist()
+        if not (
+            guide_active(settings)
+            and browser_actions_allowed(settings.browser_control)
+        ):
+            return
+        self._scheduled_settings = settings
+        self._scheduled_ai_enabled = bool(self.ai_enabled_var.get())
+        self._guide_exclude_id = None
+        self._guide_logical_screen = None
+        try:
+            self._guide_exclude_id = int(self.root.winfo_id())
+            self._guide_logical_screen = (
+                self.root.winfo_screenwidth(),
+                self.root.winfo_screenheight(),
+            )
+        except (tk.TclError, ValueError, TypeError):
+            pass
+        self.update_ai_status(f"Auto-advance turn {self._auto_count}/{AUTO_ADVANCE_MAX}")
+        threading.Thread(
+            target=self._run_guide_turn,
+            args=(self.current_transcription,),
+            kwargs={"auto": True},
+            daemon=True,
+        ).start()
+
+    def _page_for_guide(self, model: str, *, include_image: bool = True):
+        """Attach to a debuggable browser window, preferring the shared/foreground one."""
+        window_id = self._shared_window_id or foreign_window_id(self._guide_exclude_id)
+        candidates = []
+        if window_id:
+            candidates.append(int(window_id))
+        for hwnd in debuggable_browser_window_ids():
+            if hwnd not in candidates:
+                candidates.append(hwnd)
+        fallback = None
+        for candidate in candidates:
+            try:
+                page = look_at_browser(candidate, model, include_image=include_image)
+            except Exception:
+                page = None
+            if page is None:
+                continue
+            if page.attached:
+                self._shared_window_id = candidate
+                return page
+            if fallback is None:
+                fallback = page
+        if window_id:
+            self._shared_window_id = int(window_id)
+        return fallback
 
     def _capture_for_guide(self, vision: str):
         share_mode = "screen" if vision == VISION_SCREEN else "window"
@@ -1556,12 +2496,17 @@ class SpeechTranscriptionApp:
     def _speak_reply(self, text: str, generation: int):
         if generation != self._speech_generation:
             return
-        if not (OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.client):
-            self.root.after(0, lambda: self.update_ai_status("Speech needs an API key"))
+        if not TTS_USES_OPENAI and is_lmstudio_model(openai_config.model):
+            self.root.after(0, lambda: self.update_ai_status("Voice stays off for LM Studio"))
+            return
+        speaker = openai_analyzer.speech_client() if OPENAI_AVAILABLE and openai_analyzer else None
+        if speaker is None:
+            self.root.after(0, lambda: self.update_ai_status("Speech needs an OpenAI key"))
             return
 
         paused_for_speech = False
         self._speech_active = True
+        timer = None
         try:
             if self.is_listening and not self.is_paused:
                 self.is_paused = True
@@ -1573,17 +2518,37 @@ class SpeechTranscriptionApp:
             with self.audio_device_lock:
                 if generation != self._speech_generation:
                     return
-                wav_bytes = synthesize_speech(openai_analyzer.client, text)
-                if wav_bytes:
-                    self.root.after(0, self.increment_api_counter)
-                    play_wav_bytes(
-                        wav_bytes,
-                        lambda: generation != self._speech_generation or not speaks(self._current_assist()),
-                    )
+                parts = speech_parts(text)
+                if not parts:
+                    return
+                should_stop = lambda: (
+                    generation != self._speech_generation or not speaks(self._current_assist())
+                )
+                timer = TurnTimer("speech")
+                timer.start("synthesize")
+                clips = []
+                for part in parts:
+                    clip = synthesize_speech(speaker, part)
+                    if clip:
+                        clips.append(clip)
+                        self.root.after(0, self.increment_api_counter)
+                timer.stop(f"parts={len(clips)} chars={sum(len(part) for part in parts)}")
+                if clips:
+                    pause = 0
+                    if len(clips) > 1 and not rapid_fire_mode(self._current_assist()):
+                        pause = PART_PAUSE_SECONDS
+                    timer.start("play")
+                    for index, clip in enumerate(clips):
+                        if index and wait_between_parts(pause, should_stop):
+                            break
+                        play_wav_bytes(clip, should_stop)
+                    timer.stop()
         except Exception as exc:
             print(f"Speech playback failed: {exc}")
             self.root.after(0, lambda: self.update_ai_status("Speech playback failed"))
         finally:
+            if timer is not None:
+                timer.finish()
             self._speech_active = False
             if paused_for_speech and self._resume_after_speech and self.is_listening:
                 self.is_paused = False
@@ -1610,31 +2575,183 @@ class SpeechTranscriptionApp:
             self.status_label.config(text="Status: Listening...")
         self._sync_collapsed_toolbar_controls()
     
-    def show_ai_analysis(self, content, speak=False, source="analysis"):
-        """Display AI-driven analysis in the AI pane.
+    def add_context_files(self):
+        """Attach text files so the next reply can use them as context."""
+        if not FILE_EXCHANGE_ENABLED:
+            return
+        paths = filedialog.askopenfilenames(parent=self.root, title="Add files for context")
+        if not paths:
+            return
+        added = []
+        with self._attached_lock:
+            room = MAX_ATTACHED_FILES - len(self._attached_blocks)
+            for path in paths[:room]:
+                self._attached_blocks.append(load_context_file(path))
+                self._attached_names.append(os.path.basename(path))
+                added.append(os.path.basename(path))
+        if added:
+            self._refresh_files_label()
+            self.update_ai_status("Attached " + ", ".join(added))
+        elif paths:
+            self.update_ai_status(f"Only {MAX_ATTACHED_FILES} files can be attached")
 
-        Guide text and the original analysis stay in separate sections so
-        turning both on does not erase one with the other.
+    def clear_context_files(self):
+        with self._attached_lock:
+            self._attached_blocks = []
+            self._attached_names = []
+        self._refresh_files_label()
+        self.update_ai_status("Cleared attached files")
+
+    def attached_context(self) -> str:
+        with self._attached_lock:
+            blocks = list(self._attached_blocks)
+        return format_attached_context(blocks)
+
+    def _refresh_files_label(self):
+        if not hasattr(self, "files_label"):
+            return
+        with self._attached_lock:
+            names = list(self._attached_names)
+        if names:
+            shown = ", ".join(names)
+            if len(shown) > 80:
+                shown = shown[:77] + "..."
+            self.files_label.config(text=f"Files: {shown}")
+        else:
+            self.files_label.config(text="Files: none")
+
+    def _note_output_files(self, paths: list[str]):
+        self._output_files.extend(paths)
+        if hasattr(self, "download_button"):
+            self.download_button.config(state=tk.NORMAL)
+        print("Saved " + ", ".join(paths))
+
+    def download_output_file(self):
+        """Copy a produced file to a place the user chooses."""
+        if not self._output_files:
+            return
+        source = self._output_files[-1]
+        if len(self._output_files) > 1:
+            choice = self._choose_output_file()
+            if not choice:
+                return
+            source = choice
+        destination = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Download file",
+            initialfile=os.path.basename(source),
+        )
+        if not destination:
+            return
+        try:
+            shutil.copyfile(source, destination)
+        except OSError as exc:
+            messagebox.showerror("Download failed", str(exc))
+            return
+        self.update_ai_status(f"Downloaded {destination}")
+
+    def _choose_output_file(self) -> str:
+        """Pick one produced file when more than one is waiting."""
+        picker = tk.Toplevel(self.root)
+        picker.title("Download file")
+        picker.transient(self.root)
+        chosen = {"path": ""}
+        listbox = tk.Listbox(picker, width=60, height=min(8, len(self._output_files)))
+        for path in self._output_files:
+            listbox.insert(tk.END, path)
+        listbox.selection_set(tk.END)
+        listbox.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        def use_selection():
+            selection = listbox.curselection()
+            if selection:
+                chosen["path"] = self._output_files[selection[0]]
+            picker.destroy()
+
+        ttk.Button(picker, text="Download", command=use_selection).pack(pady=(0, 8))
+        picker.grab_set()
+        self.root.wait_window(picker)
+        return chosen["path"]
+
+    def on_live_scroll_toggled(self):
+        """Follow the newest text when Live scroll is turned on."""
+        if self.live_scroll.get():
+            self._follow_live(self.transcription_text)
+            self._follow_live(self.ai_text)
+            self._follow_live(self.topic_text)
+
+    def _follow_live(self, widget):
+        if getattr(self, "live_scroll", None) is not None and self.live_scroll.get():
+            widget.see(tk.END)
+
+    def _bind_scroll_wheel(self, widget):
+        """Scroll a pane from the wheel even when the text is read-only."""
+        def on_wheel(event, target=widget):
+            delta = getattr(event, "delta", 0)
+            if delta:
+                steps = int(-delta / 120)
+                if steps == 0:
+                    steps = -1 if delta > 0 else 1
+                target.yview_scroll(steps, "units")
+            elif getattr(event, "num", None) == 4:
+                target.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                target.yview_scroll(1, "units")
+            return "break"
+
+        widget.bind("<MouseWheel>", on_wheel)
+        widget.bind("<Button-4>", on_wheel)
+        widget.bind("<Button-5>", on_wheel)
+
+    def show_ai_analysis(self, content, speak=False, source="analysis", block_id=None):
+        """Append AI output. A streaming update replaces only its own block.
+
+        Older answers stay in the pane. Live scroll follows the end when enabled.
+        block_id keeps two answers that arrive together from copying each other.
         """
         try:
             if not hasattr(self, "_ai_sections"):
                 self._ai_sections = {"guide": "", "analysis": ""}
             if source not in self._ai_sections:
                 source = "analysis"
-            self._ai_sections[source] = content or ""
-            parts = []
-            if self._ai_sections["guide"]:
-                parts.append(self._ai_sections["guide"])
-            if self._ai_sections["analysis"]:
-                parts.append(self._ai_sections["analysis"])
-            combined = "\n\n".join(parts)
+            incoming = content or ""
+            previous = self._ai_sections.get(source, "")
+            self._ai_sections[source] = incoming
+            if not incoming.strip():
+                return
+
             self.ai_text.config(state=tk.NORMAL)
-            self.ai_text.delete("1.0", tk.END)
-            self.ai_text.insert("1.0", combined)
+            if block_id:
+                start_mark = f"blk{block_id}s"
+                end_mark = f"blk{block_id}e"
+                same_block = start_mark in self.ai_text.mark_names()
+            else:
+                start_mark = f"{source}_live_start"
+                end_mark = f"{source}_live_end"
+                same_block = analysis_continues(previous, incoming) and start_mark in self.ai_text.mark_names()
+            if same_block:
+                self.ai_text.delete(start_mark, end_mark)
+                self.ai_text.insert(start_mark, incoming)
+                self.ai_text.mark_set(end_mark, f"{start_mark}+{len(incoming)}c")
+                self.ai_text.mark_gravity(end_mark, tk.LEFT)
+            else:
+                # end-1c is the last real insert point. end itself sits past the
+                # newline the text widget always keeps, so marks there do not
+                # surround the body.
+                if self.ai_text.index("end-1c") != "1.0":
+                    self.ai_text.insert("end-1c", "\n\n")
+                label = "Guide" if source == "guide" else "Analysis"
+                self.ai_text.insert("end-1c", f"[{time.strftime('%H:%M:%S')}] {label}\n")
+                self.ai_text.mark_set(start_mark, "end-1c")
+                self.ai_text.mark_gravity(start_mark, tk.LEFT)
+                self.ai_text.insert(start_mark, incoming)
+                self.ai_text.mark_set(end_mark, f"{start_mark}+{len(incoming)}c")
+                self.ai_text.mark_gravity(end_mark, tk.LEFT)
             self.ai_text.config(state=tk.DISABLED)
-            self.ai_text.see(tk.END)
+            self._follow_live(self.ai_text)
             if speak and speaks(self._current_assist()):
-                self._start_speech(content)
+                if speech_parts(incoming):
+                    self._start_speech(incoming)
         except Exception as e:
             print(f"Error displaying AI analysis: {e}")
     
@@ -1677,6 +2794,24 @@ class SpeechTranscriptionApp:
             self.cost_label.config(text=f"Session Cost: ${self.session_cost:.4f}")
         except Exception as e:
             print(f"Error updating cost display: {e}")
+
+    def _refresh_credits(self):
+        """Refresh the remaining-credits label off the UI thread."""
+        if not OPENAI_AVAILABLE or openai_analyzer is None:
+            return
+        model = openai_config.model
+
+        def _work():
+            text = fetch_credit_balance(model)
+            label = f"Credits: {text}" if text else "Credits: n/a"
+            self.root.after(0, lambda: self.credits_label.config(text=label))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _poll_credits(self):
+        """Periodic credit refresh; reschedules itself."""
+        self._refresh_credits()
+        self.root.after(CREDITS_POLL_MS, self._poll_credits)
     
     def update_api_counter_display(self):
         """Update the API counter display in the UI"""
@@ -1732,39 +2867,50 @@ class SpeechTranscriptionApp:
     
     def generate_ai_analysis(self, category, explanation):
         """Generate AI-driven analysis for a topic"""
+        timer = None
         try:
             # Update AI status to processing
             self.root.after(0, lambda: self.update_ai_status("Processing..."))
             
             # Use OpenAI if available and enabled
             if OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available():
-                print(f"Using OpenAI for topic analysis: {category}")
+                print(f"Using {provider_label(openai_config.model)} for topic analysis: {category}")
                 print(f"OpenAI_AVAILABLE: {OPENAI_AVAILABLE}")
                 print(f"openai_analyzer.is_available(): {openai_analyzer.is_available()}")
-                self.root.after(0, lambda: self.update_ai_status("Calling OpenAI..."))
+                calling = f"Calling {provider_label(openai_config.model)}..."
+                self.root.after(0, lambda message=calling: self.update_ai_status(message))
+                stream = self._make_ai_stream_callback()
+                timer = TurnTimer("analysis")
+                timer.start("model")
                 ai_content, cost = openai_analyzer.generate_topic_analysis(
                     category,
                     explanation,
-                    stream_callback=self._make_ai_stream_callback(),
+                    stream_callback=stream,
                 )
+                timer.stop(f"topic {provider_label(openai_config.model)} {category}")
+                timer.finish()
                 if cost > 0:
                     # Schedule cost and API counter updates on main thread to prevent hanging
                     self.root.after(0, lambda: self.add_to_session_cost(cost))
                     self.root.after(0, lambda: self.increment_api_counter())
                 self.root.after(0, lambda: self.update_ai_status("Completed"))
-                return ai_content
+                log_session_line("Analysis", ai_content)
+                return ai_content, stream.block_id
             else:
                 # Fallback to template-based analysis
                 print(f"Using template fallback for topic analysis: {category}")
                 self.root.after(0, lambda: self.update_ai_status("Using Template"))
                 ai_content = self._get_template_ai_analysis(category, explanation)
                 self.root.after(0, lambda: self.update_ai_status("Completed"))
-                return ai_content
+                log_session_line("Analysis", ai_content)
+                return ai_content, None
             
         except Exception as e:
+            if timer is not None:
+                timer.finish()
             print(f"AI analysis generation failed: {e}")
             self.root.after(0, lambda: self.update_ai_status("Error"))
-            return f"AI analysis generation failed: {e}"
+            return f"AI analysis generation failed: {e}", None
     
     def _get_template_ai_analysis(self, category, explanation):
         """Template-based AI analysis fallback"""
@@ -1803,21 +2949,27 @@ class SpeechTranscriptionApp:
     
     def generate_ai_troubleshooting(self, question_text, suggestions):
         """Generate AI-driven troubleshooting analysis"""
+        timer = None
         try:
             # Update AI status to processing
             self.root.after(0, lambda: self.update_ai_status("Processing..."))
             
             # Use OpenAI if available and enabled
             if OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available():
-                print(f"Using OpenAI for troubleshooting analysis")
+                print(f"Using {provider_label(openai_config.model)} for troubleshooting analysis")
                 print(f"OpenAI_AVAILABLE: {OPENAI_AVAILABLE}")
                 print(f"openai_analyzer.is_available(): {openai_analyzer.is_available()}")
-                self.root.after(0, lambda: self.update_ai_status("Calling OpenAI..."))
+                calling = f"Calling {provider_label(openai_config.model)}..."
+                self.root.after(0, lambda message=calling: self.update_ai_status(message))
+                timer = TurnTimer("analysis")
+                timer.start("model")
                 ai_content, cost = openai_analyzer.generate_troubleshooting_analysis(
                     question_text,
                     suggestions,
                     stream_callback=self._make_ai_stream_callback(),
                 )
+                timer.stop(f"troubleshooting {provider_label(openai_config.model)}")
+                timer.finish()
                 if cost > 0:
                     # Schedule cost and API counter updates on main thread to prevent hanging
                     self.root.after(0, lambda: self.add_to_session_cost(cost))
@@ -1833,6 +2985,8 @@ class SpeechTranscriptionApp:
                 return ai_content
             
         except Exception as e:
+            if timer is not None:
+                timer.finish()
             print(f"AI troubleshooting analysis generation failed: {e}")
             self.root.after(0, lambda: self.update_ai_status("Error"))
             return f"AI troubleshooting analysis generation failed: {e}"
@@ -1872,6 +3026,7 @@ class SpeechTranscriptionApp:
     
     def generate_contextual_ai_analysis(self, category, explanation, full_transcription, detected_keyword):
         """Generate AI analysis based on keywords AND full transcription context"""
+        timer = None
         try:
             print(f"DEBUG: generate_contextual_ai_analysis called with category='{category}', keyword='{detected_keyword}'")
             print(f"DEBUG: Full transcription: '{full_transcription}'")
@@ -1890,10 +3045,11 @@ class SpeechTranscriptionApp:
             
             # Use OpenAI if available and enabled
             if OPENAI_AVAILABLE and openai_analyzer and openai_analyzer.is_available():
-                print(f"Using OpenAI for contextual analysis: {category} (type: {question_type})")
+                print(f"Using {provider_label(openai_config.model)} for contextual analysis: {category} (type: {question_type})")
                 print(f"OpenAI_AVAILABLE: {OPENAI_AVAILABLE}")
                 print(f"openai_analyzer.is_available(): {openai_analyzer.is_available()}")
-                self.root.after(0, lambda: self.update_ai_status("Calling OpenAI..."))
+                calling = f"Calling {provider_label(openai_config.model)}..."
+                self.root.after(0, lambda message=calling: self.update_ai_status(message))
                 
                 # Create enhanced context for OpenAI with question type
                 enhanced_explanation = explanation.copy()
@@ -1909,6 +3065,11 @@ class SpeechTranscriptionApp:
                 context_parts.append("QUESTION TYPE:")
                 context_parts.append(question_type)
                 context_parts.append("")
+                attached_text = self.attached_context()
+                if attached_text:
+                    context_parts.append("ATTACHED FILES:")
+                    context_parts.append(attached_text)
+                    context_parts.append("")
                 context_parts.append("IMPORTANT: Focus ONLY on the user's actual question. Do not inject irrelevant content.")
                 context_parts.append("Please provide a comprehensive response that addresses the ENTIRE question above.")
                 
@@ -1917,11 +3078,16 @@ class SpeechTranscriptionApp:
                 enhanced_explanation['question_type'] = question_type
                 enhanced_explanation['session_context'] = f"This is part of an ongoing technical discussion session. Question type: {question_type}"
                 
+                stream = self._make_ai_stream_callback()
+                timer = TurnTimer("analysis")
+                timer.start("model")
                 ai_content, cost = openai_analyzer.generate_topic_analysis(
                     category,
                     enhanced_explanation,
-                    stream_callback=self._make_ai_stream_callback(),
+                    stream_callback=stream,
                 )
+                timer.stop(f"context {provider_label(openai_config.model)} {category}")
+                timer.finish()
                 if cost > 0:
                     # Schedule cost and API counter updates on main thread to prevent hanging
                     self.root.after(0, lambda: self.add_to_session_cost(cost))
@@ -1929,7 +3095,8 @@ class SpeechTranscriptionApp:
                 
                 # Update status to completed
                 self.root.after(0, lambda: self.update_ai_status("Completed"))
-                return ai_content
+                log_session_line("Analysis", ai_content)
+                return ai_content, stream.block_id
             else:
                 # Fallback to template-based analysis with context and question type
                 print(f"Using template fallback for contextual analysis: {category} (type: {question_type})")
@@ -1938,12 +3105,15 @@ class SpeechTranscriptionApp:
                 self.root.after(0, lambda: self.update_ai_status("Using Template"))
                 ai_content = self._get_contextual_template_analysis(category, explanation, full_transcription, detected_keyword, question_type)
                 self.root.after(0, lambda: self.update_ai_status("Completed"))
-                return ai_content
+                log_session_line("Analysis", ai_content)
+                return ai_content, None
             
         except Exception as e:
+            if timer is not None:
+                timer.finish()
             print(f"Contextual AI analysis generation failed: {e}")
             self.root.after(0, lambda: self.update_ai_status("Error"))
-            return f"Contextual AI analysis generation failed: {e}"
+            return f"Contextual AI analysis generation failed: {e}", None
     
     def _get_contextual_template_analysis(self, category, explanation, full_transcription, detected_keyword, question_type='troubleshooting'):
         """Template-based contextual analysis fallback with adaptive question types"""
@@ -2069,7 +3239,7 @@ class SpeechTranscriptionApp:
         
         return ai_content
     
-    def check_and_analyze_keywords_throttled(self, text):
+    def check_and_analyze_keywords_throttled(self, text, full_transcription=None):
         """Throttled version of keyword analysis to prevent UI freezing"""
         try:
             current_time = time.time()
@@ -2078,8 +3248,11 @@ class SpeechTranscriptionApp:
             if current_time - self.last_ai_analysis_time < self.ai_analysis_throttle_seconds:
                 return  # Skip analysis if too soon
             
-            # Get current full transcription
-            current_transcription = self.transcription_text.get("1.0", tk.END).strip()
+            # The transcript is read on the UI thread. Reading the widget here can stall the window.
+            if full_transcription is None:
+                current_transcription = self.transcription_text.get("1.0", tk.END).strip()
+            else:
+                current_transcription = full_transcription.strip()
             
             # Only analyze if transcription has changed since last analysis
             # After Clear Text, last_analyzed_transcription is "", so any new content should trigger analysis
@@ -2170,23 +3343,28 @@ class SpeechTranscriptionApp:
         except Exception as e:
             print(f"Error processing buffered content: {e}")
     
-    def show_topic_explanation(self, category):
+    def show_topic_explanation(self, category, with_ai=True):
         """Display topic explanation for the clicked keyword category"""
-        # Check cache first
-        cached_explanation = self.get_cached_explanation(category)
+        explanations = self.get_topic_explanations()
+        explanation = explanations.get(category)
+        question = ""
+        try:
+            question = self.transcription_text.get("1.0", "end-1c").lower()
+        except tk.TclError:
+            question = ""
+        boot_words = ("boot", "grub", "startup", "initramfs", "uefi", "bios")
+        has_boot = bool(explanation and "boot_process" in explanation)
+        show_boot = ALWAYS_SHOW_BOOT_PROCESS or any(word in question for word in boot_words)
+        topic_key = category if show_boot or not has_boot else f"{category}:direct"
+        cached_explanation = self.get_cached_explanation(topic_key)
         if cached_explanation:
-            # Use cached explanation
             self.topic_text.config(state=tk.NORMAL)
             self.topic_text.delete("1.0", tk.END)
             self.topic_text.insert("1.0", cached_explanation)
             self.topic_text.config(state=tk.DISABLED)
             return
-        
-        explanations = self.get_topic_explanations()
-        
+
         if category in explanations:
-            explanation = explanations[category]
-            
             # Clear and update topic text
             self.topic_text.config(state=tk.NORMAL)
             self.topic_text.delete("1.0", tk.END)
@@ -2195,8 +3373,8 @@ class SpeechTranscriptionApp:
             formatted_text = f"Topic: {explanation['title']}\n\n"
             formatted_text += f"Summary: {explanation['summary']}\n\n"
             
-            # Include boot process explanation if available (for Linux topic)
-            if 'boot_process' in explanation:
+            # The Linux topic carries a boot writeup. Show it for boot questions.
+            if 'boot_process' in explanation and show_boot:
                 formatted_text += f"{explanation['boot_process']}\n\n"
             
             formatted_text += f"Technical Challenges:\n{explanation['challenges']}\n\n"
@@ -2206,13 +3384,13 @@ class SpeechTranscriptionApp:
             self.topic_text.config(state=tk.DISABLED)
             
             # Cache the explanation
-            self.cache_explanation(category, formatted_text)
+            self.cache_explanation(topic_key, formatted_text)
             
             # Show AI analysis for the topic (if enabled)
-            if self.ai_enabled_var.get():
-                ai_content = self.generate_ai_analysis(category, explanation)
-                self.show_ai_analysis(ai_content)
-            else:
+            if with_ai and self.ai_enabled_var.get():
+                ai_content, block_id = self.generate_ai_analysis(category, explanation)
+                self.show_ai_analysis(ai_content, block_id=block_id)
+            elif with_ai:
                 self.show_ai_analysis("AI Analysis disabled. Enable the checkbox to see AI-enhanced insights.")
     
     def get_topic_explanations(self):
@@ -2281,6 +3459,13 @@ class SpeechTranscriptionApp:
                     print(f"DEBUG: Detected question type '{question_type}' with pattern '{pattern}'")
                     return question_type
         
+        if is_direct_howto(text_lower):
+            print("DEBUG: Detected question type 'howto'")
+            return "howto"
+        if is_direct_explanation(text_lower):
+            print("DEBUG: Detected question type 'explain'")
+            return "explain"
+
         # Default to troubleshooting if no specific type detected
         print(f"DEBUG: No specific question type detected, defaulting to 'troubleshooting'")
         return 'troubleshooting'
@@ -2344,6 +3529,8 @@ class SpeechTranscriptionApp:
     
     def provide_troubleshooting_suggestions(self, question_text):
         """Provide troubleshooting suggestions based on the question"""
+        if is_direct_howto(question_text) or is_direct_explanation(question_text):
+            return
         # Check cache first
         question_hash = hashlib.md5(question_text.encode()).hexdigest()
         cached_suggestions = self.get_cached_troubleshooting(question_hash)
@@ -2380,8 +3567,8 @@ class SpeechTranscriptionApp:
             # Show AI analysis for troubleshooting (if enabled)
             if self.ai_enabled_var.get():
                 # Use the new contextual AI analysis instead of old troubleshooting
-                ai_content = self.generate_contextual_ai_analysis("troubleshooting", suggestions, question_text, "troubleshooting")
-                self.show_ai_analysis(ai_content)
+                ai_content, block_id = self.generate_contextual_ai_analysis("troubleshooting", suggestions, question_text, "troubleshooting")
+                self.show_ai_analysis(ai_content, block_id=block_id)
             else:
                 self.show_ai_analysis("AI Analysis disabled. Enable the checkbox to see AI-enhanced insights.")
     
@@ -2553,6 +3740,7 @@ class SpeechTranscriptionApp:
     def clear_transcription(self):
         """Clear the transcription text and all analysis panes"""
         self.transcription_text.delete("1.0", tk.END)
+        self._ensure_entry_mark()
         
         # Clear all keyword tags
         tags_to_remove = [tag for tag in self.transcription_text.tag_names() 
@@ -2572,7 +3760,18 @@ class SpeechTranscriptionApp:
         
         self.current_transcription = ""
         self._guide_cursor = 0
+        self._guide_page_key = ""
+        self._auto_count = 0
+        self._auto_stall = 0
+        self._auto_stall_key = ""
+        self._guide_utterance = ""
+        self._last_guide_spoken = ""
+        with self._dialogue_lock:
+            self._dialogue = []
         self._ai_sections = {"guide": "", "analysis": ""}
+        for mark in list(self.ai_text.mark_names()):
+            if mark.endswith("_live_start") or mark.endswith("_live_end"):
+                self.ai_text.mark_unset(mark)
         
         # Reset analyzed keywords to allow fresh analysis
         self.analyzed_keywords.clear()
@@ -2629,8 +3828,133 @@ class SpeechTranscriptionApp:
         
         print("Cleared transcription, topic explanation, and AI analysis panes")
 
+    def begin_training_run(self, prompt: str, output_path: str, timeout: float):
+        """Inject one problem, then record the transcript and the window."""
+        self._training_prompt = prompt
+        self._training_output = output_path
+        self._training_timeout = timeout
+        self._training_exit_code = 1
+        self._training_finished = False
+        self._training_last_len = 0
+        self._training_stable_since = None
+        self.root.title("agent-hoy training")
+        self.root.after(600, self._training_begin)
+
+    def _training_begin(self):
+        if hasattr(self, "transcription_assist"):
+            self.transcription_assist.set(True)
+        if hasattr(self, "voice_assist"):
+            self.voice_assist.set(False)
+        if hasattr(self, "vision_mode"):
+            self.vision_mode.set("screen")
+        if hasattr(self, "browser_control"):
+            self.browser_control.set(False)
+        self._training_started = time.time()
+        self._training_deadline = self._training_started + self._training_timeout
+        if TRAINING_WINDOW_ONTOP:
+            try:
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.update()
+            except tk.TclError:
+                pass
+        self.update_transcription(self._training_prompt)
+        self.root.after(400, self._training_poll)
+
+    def _training_poll(self):
+        if self._training_finished:
+            return
+        if time.time() > self._training_deadline:
+            self._training_finish(timed_out=True)
+            return
+        content = self.ai_text.get("1.0", "end-1c")
+        length = len(content.strip())
+        busy = self.guide_running or self.ai_analysis_running or self._speech_active
+        if length != self._training_last_len:
+            self._training_last_len = length
+            self._training_stable_since = time.time()
+        stable = (
+            self._training_stable_since is not None
+            and time.time() - self._training_stable_since >= STABLE_SECONDS
+        )
+        if length > 0 and not busy and stable and time.time() - self._training_started > 3:
+            self._training_finish(timed_out=False)
+            return
+        self.root.after(400, self._training_poll)
+
+    def _training_finish(self, timed_out: bool):
+        if self._training_finished:
+            return
+        self._training_finished = True
+        from pathlib import Path
+
+        try:
+            self.root.attributes("-topmost", False)
+            self.root.deiconify()
+            self.root.lift()
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+        output = Path(self._training_output)
+        image_path = output.with_suffix(".png")
+        try:
+            hwnd = int(self.root.winfo_id())
+        except (tk.TclError, ValueError, TypeError):
+            hwnd = 0
+        captured = capture_window_by_id(hwnd) if hwnd else None
+        image_bytes = captured.png_bytes if captured else None
+        vision_error = None if captured is None else captured.error
+        vision_label = "" if captured is None else captured.label
+        if image_bytes:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            image_path.write_bytes(image_bytes)
+        transcript = self.transcription_text.get("1.0", "end-1c")
+        ai_text = self.ai_text.get("1.0", "end-1c")
+        topic_text = self.topic_text.get("1.0", "end-1c")
+        evaluation = evaluate_session(
+            self._training_prompt,
+            transcript,
+            ai_text,
+            vision_error,
+            image_bytes,
+            timed_out,
+        )
+        iteration = 1
+        suffix = output.stem.split("-")[-1]
+        if suffix.isdigit():
+            iteration = int(suffix)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            render_session_report(
+                iteration=iteration,
+                prompt=self._training_prompt,
+                transcript=transcript,
+                ai_text=ai_text,
+                topic_text=topic_text,
+                vision_label=vision_label,
+                vision_error=vision_error,
+                image_name=image_path.name,
+                evaluation=evaluation,
+            ),
+            encoding="utf-8",
+        )
+        self._training_exit_code = 0 if evaluation.passed else 1
+        print(f"Training report {output} passed={str(evaluation.passed).lower()}")
+        self.root.after(200, self.root.quit)
+
 def main():
     """Main application entry point"""
+    args = parse_train_args()
+    if args.train:
+        raise SystemExit(run_training(args))
+    if args.training_run and not args.prompt:
+        print("A training run needs a prompt.")
+        raise SystemExit(2)
+    if args.training_run and not args.output:
+        print("A training run needs an output path.")
+        raise SystemExit(2)
+
     root = tk.Tk()
     app = SpeechTranscriptionApp(root)
     
@@ -2641,7 +3965,11 @@ def main():
         root.destroy()
     
     root.protocol("WM_DELETE_WINDOW", on_closing)
+    if args.training_run:
+        app.begin_training_run(args.prompt, args.output, args.timeout)
     root.mainloop()
+    if args.training_run:
+        raise SystemExit(getattr(app, "_training_exit_code", 1))
 
 if __name__ == "__main__":
     main()

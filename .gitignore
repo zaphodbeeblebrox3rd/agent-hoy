@@ -1,6 +1,21 @@
 # Project-specific files
+.vscode/
 cache/
 openai_key.txt
+xai_key.txt
+ai_provider_keys.txt
+# Live assistant memory
+memory/
+# Stage timings for slow turns
+metrics/
+# Training session transcripts and screenshots
+training/
+# Files the assistant writes on request
+output/
+# Per-day session logs
+transcripts/
+# study_runner.py per-turn page dumps and screenshots
+runner_pages/
 # Local config overrides (shipped defaults are conf/*.conf.example)
 conf/*.conf
 .install-profile

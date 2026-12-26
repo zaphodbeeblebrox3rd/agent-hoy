@@ -84,7 +84,7 @@ def test_rollback_flags():
 def test_reasoning_model_detection():
     print("\nTesting GPT-5/GPT-6 reasoning model detection...")
     try:
-        from openai_config import is_reasoning_model
+        from openai_config import AVAILABLE_MODELS, is_reasoning_model
 
         assert is_reasoning_model("gpt-5.4-mini") is True
         assert is_reasoning_model("gpt-5.5") is True
@@ -95,10 +95,65 @@ def test_reasoning_model_detection():
         assert is_reasoning_model("gpt-6-luna") is True
         assert is_reasoning_model("gpt-5-chat-latest") is False
         assert is_reasoning_model("gpt-4.1-mini") is False
+        from openai_config import is_grok_model
+
+        assert is_grok_model("grok-4.7") is True
+        assert is_grok_model("gpt-4.1-mini") is False
+        assert is_reasoning_model("grok-4.7") is False
+        assert any(model_id == "grok-4.7" for _label, model_id in AVAILABLE_MODELS)
+        from openai_config import (
+            is_lmstudio_model,
+            pick_loaded_lmstudio_model,
+            provider_label,
+            uses_chat_completions,
+        )
+
+        assert is_lmstudio_model("lmstudio") is True
+        assert is_lmstudio_model("grok-4.7") is False
+        assert is_reasoning_model("lmstudio") is False
+        assert uses_chat_completions("lmstudio") is True
+        assert uses_chat_completions("gpt-4.1-mini") is False
+        assert provider_label("lmstudio") == "LM Studio"
+        assert any(model_id == "lmstudio" for _label, model_id in AVAILABLE_MODELS)
+        assert pick_loaded_lmstudio_model(
+            [
+                {"id": "embed", "type": "embeddings", "state": "loaded"},
+                {"id": "qwen-local", "type": "llm", "state": "not-loaded"},
+                {"id": "llama-local", "type": "llm", "state": "loaded"},
+            ]
+        ) == "llama-local"
+        assert pick_loaded_lmstudio_model([{"id": "waiting", "state": "not-loaded"}]) is None
         print("OK reasoning model detection")
         return True
     except Exception as e:
         print(f"FAIL reasoning model detection: {e}")
+        return False
+
+
+def test_speech_stays_on_openai():
+    print("\nTesting speech client stays on OpenAI...")
+    try:
+        from openai_config import openai_config
+        from openai_integration import OpenAIAnalyzer
+        from voice_output import TTS_USES_OPENAI
+
+        assert TTS_USES_OPENAI is True
+        analyzer = OpenAIAnalyzer()
+        original_model = openai_config.get_model()
+        try:
+            openai_config.set_model("grok-4.7")
+            assert analyzer._ensure_client() is True
+            speaker = analyzer.speech_client()
+            assert speaker is not None
+            assert speaker is not analyzer.client
+            assert "api.openai.com" in str(speaker.base_url)
+            assert "api.x.ai" in str(analyzer.client.base_url)
+        finally:
+            openai_config.set_model(original_model)
+        print("OK speech client stays on OpenAI")
+        return True
+    except Exception as e:
+        print(f"FAIL speech client: {e}")
         return False
 
 
@@ -111,23 +166,46 @@ def test_responses_kwargs_builder():
         analyzer = OpenAIAnalyzer()
         original_model = openai_config.get_model()
 
-        openai_config.set_model("gpt-5.4-mini")
-        gpt5_kwargs = analyzer._build_responses_kwargs("test prompt")
-        assert "temperature" not in gpt5_kwargs
-        assert gpt5_kwargs["reasoning"]["effort"] == openai_config.reasoning_effort
-        assert gpt5_kwargs["text"]["verbosity"] == openai_config.text_verbosity
+        try:
+            openai_config.set_model("gpt-5.4-mini")
+            gpt5_kwargs = analyzer._build_responses_kwargs("test prompt")
+            assert "temperature" not in gpt5_kwargs
+            assert gpt5_kwargs["reasoning"]["effort"] == openai_config.reasoning_effort
+            assert gpt5_kwargs["text"]["verbosity"] == openai_config.text_verbosity
 
-        openai_config.set_model("gpt-6-astra")
-        gpt6_kwargs = analyzer._build_responses_kwargs("test prompt")
-        assert "temperature" not in gpt6_kwargs
-        assert gpt6_kwargs["reasoning"]["effort"] == openai_config.reasoning_effort
+            openai_config.set_model("gpt-6-astra")
+            gpt6_kwargs = analyzer._build_responses_kwargs("test prompt")
+            assert "temperature" not in gpt6_kwargs
+            assert gpt6_kwargs["reasoning"]["effort"] == openai_config.reasoning_effort
 
-        openai_config.set_model("gpt-4.1-mini")
-        gpt4_kwargs = analyzer._build_responses_kwargs("test prompt")
-        assert "temperature" in gpt4_kwargs
-        assert "reasoning" not in gpt4_kwargs
+            openai_config.set_model("gpt-4.1-mini")
+            gpt4_kwargs = analyzer._build_responses_kwargs("test prompt")
+            assert "temperature" in gpt4_kwargs
+            assert "reasoning" not in gpt4_kwargs
 
-        openai_config.set_model(original_model)
+            openai_config.set_model("lmstudio")
+            analyzer._lmstudio_loaded_id = "llama-local"
+            local_kwargs = analyzer._build_chat_completions_kwargs("test prompt")
+            assert local_kwargs["model"] == "llama-local"
+            assert "temperature" in local_kwargs
+            assert "reasoning_effort" not in local_kwargs
+
+            openai_config.set_model("grok-4.7")
+            original_effort = openai_config.get_reasoning_effort()
+            try:
+                openai_config.set_reasoning_effort("medium")
+                grok_kwargs = analyzer._build_chat_completions_kwargs("test prompt")
+                assert grok_kwargs["model"] == "grok-4.7"
+                assert "temperature" not in grok_kwargs
+                assert grok_kwargs["reasoning_effort"] == "medium"
+
+                openai_config.set_reasoning_effort("max")
+                grok_capped = analyzer._build_chat_completions_kwargs("test prompt")
+                assert grok_capped["reasoning_effort"] == "high"
+            finally:
+                openai_config.set_reasoning_effort(original_effort)
+        finally:
+            openai_config.set_model(original_model)
         print("OK Responses API kwargs builder")
         return True
     except Exception as e:
@@ -201,10 +279,12 @@ def test_reasoning_effort_helpers():
     try:
         from openai_config import (
             REASONING_EFFORT_LEVELS,
+            effective_reasoning_effort,
             normalize_reasoning_effort,
             openai_config,
             reasoning_effort_index,
             reasoning_effort_label,
+            supports_reasoning_effort,
         )
 
         assert REASONING_EFFORT_LEVELS == ["low", "medium", "high", "xhigh", "max"]
@@ -212,6 +292,14 @@ def test_reasoning_effort_helpers():
         assert normalize_reasoning_effort("nope") == "low"
         assert reasoning_effort_index("high") == 2
         assert reasoning_effort_label("xhigh") == "Extra"
+        assert supports_reasoning_effort("gpt-6-astra") is True
+        assert supports_reasoning_effort("grok-4.7") is True
+        assert supports_reasoning_effort("gpt-4.1-mini") is False
+        assert supports_reasoning_effort("lmstudio") is False
+        assert effective_reasoning_effort("gpt-6-astra", "max") == "max"
+        assert effective_reasoning_effort("grok-4.7", "medium") == "medium"
+        assert effective_reasoning_effort("grok-4.7", "xhigh") == "high"
+        assert effective_reasoning_effort("grok-4.7", "max") == "high"
 
         original = openai_config.get_reasoning_effort()
         openai_config.set_reasoning_effort("max")
@@ -324,6 +412,7 @@ def main():
         test_openai_configuration,
         test_rollback_flags,
         test_reasoning_model_detection,
+        test_speech_stays_on_openai,
         test_responses_kwargs_builder,
         test_cache_key_includes_model,
         test_persist_model_round_trip,

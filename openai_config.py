@@ -8,6 +8,18 @@ CONF_DIR = "conf"
 DEFAULT_MODEL = "gpt-4.1-mini"
 DEFAULT_REASONING_EFFORT = "low"
 MODEL_CONFIG_FILE = "openai_model.conf"
+XAI_BASE_URL = "https://api.x.ai/v1"
+# Rollback: set False to hide LM Studio. Change the address if the server uses another port.
+LMSTUDIO_ENABLED = True
+LMSTUDIO_BASE_URL = os.getenv("LMSTUDIO_BASE_URL", "http://127.0.0.1:1234/v1")
+LMSTUDIO_MODEL_ID = "lmstudio"
+PROVIDER_KEYS_FILE = "ai_provider_keys.txt"
+# Rollback: set False to ignore ai_provider_keys.txt and use the old key files only.
+PROVIDER_KEYS_FILE_ENABLED = True
+# Rollback: set False to hide Grok and keep the picker on OpenAI only.
+GROK_MODELS_ENABLED = True
+# Rollback: set False to restore the long technical-expert system prompt.
+DIRECT_ANSWERS = True
 
 # Rollback: set False to hide GPT-6 / Pro / GPT-5.6 tiers from the Model combobox.
 # Persisted OPENAI_MODEL / conf/openai_model.conf values still work if set manually.
@@ -19,6 +31,7 @@ SHOW_EFFORT_SLIDER = True
 # Discrete effort steps for the toolbar slider (API reasoning.effort values).
 # "none" is omitted: several GPT-6 flagship models reject it.
 REASONING_EFFORT_LEVELS: List[str] = ["low", "medium", "high", "xhigh", "max"]
+GROK_MAX_REASONING_EFFORT = "high"
 REASONING_EFFORT_LABELS: Dict[str, str] = {
     "low": "Low",
     "medium": "Medium",
@@ -27,11 +40,13 @@ REASONING_EFFORT_LABELS: Dict[str, str] = {
     "max": "Max",
 }
 
-# (combobox label, API model id) — compatibility and mid-tier options
+# (combobox label, API model id)
+_GROK_MODELS: List[Tuple[str, str]] = [
+    ("Grok 4.3", "grok-4.3"),
+    ("Grok 4.7", "grok-4.7"),
+]
 _BASE_MODELS: List[Tuple[str, str]] = [
-    ("GPT-4o Mini", "gpt-4o-mini"),
     ("GPT-4o", "gpt-4o"),
-    ("GPT-4.1 Nano", "gpt-4.1-nano"),
     ("GPT-4.1 Mini", "gpt-4.1-mini"),
     ("GPT-4.1", "gpt-4.1"),
     ("GPT-5 Nano", "gpt-5-nano"),
@@ -60,41 +75,45 @@ _LATEST_PREMIUM_MODELS: List[Tuple[str, str]] = [
 
 
 def _build_available_models() -> List[Tuple[str, str]]:
-    """Merge base and premium lists, keeping a stable label order for the UI."""
-    if not INCLUDE_LATEST_PREMIUM_MODELS:
-        return list(_BASE_MODELS)
+    """Merge base, premium, Grok, and LM Studio lists in stable UI order."""
+    if INCLUDE_LATEST_PREMIUM_MODELS:
+        # Insert Pro tiers next to their non-Pro siblings; append GPT-5.6 / GPT-6 at end.
+        by_id = {model_id: (label, model_id) for label, model_id in _BASE_MODELS}
+        for label, model_id in _LATEST_PREMIUM_MODELS:
+            by_id[model_id] = (label, model_id)
 
-    # Insert Pro tiers next to their non-Pro siblings; append GPT-5.6 / GPT-6 at end.
-    by_id = {model_id: (label, model_id) for label, model_id in _BASE_MODELS}
-    for label, model_id in _LATEST_PREMIUM_MODELS:
-        by_id[model_id] = (label, model_id)
+        ordered_ids = [
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "gpt-4.1",
+            "gpt-5-nano",
+            "gpt-5-mini",
+            "gpt-5",
+            "gpt-5.2",
+            "gpt-5.2-pro",
+            "gpt-5.4-nano",
+            "gpt-5.4-mini",
+            "gpt-5.4",
+            "gpt-5.4-pro",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-5.6-luna",
+            "gpt-5.6-terra",
+            "gpt-5.6-sol",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+        ]
+        models = [by_id[model_id] for model_id in ordered_ids if model_id in by_id]
+    else:
+        models = list(_BASE_MODELS)
 
-    ordered_ids = [
-        "gpt-4o-mini",
-        "gpt-4o",
-        "gpt-4.1-nano",
-        "gpt-4.1-mini",
-        "gpt-4.1",
-        "gpt-5-nano",
-        "gpt-5-mini",
-        "gpt-5",
-        "gpt-5.2",
-        "gpt-5.2-pro",
-        "gpt-5.4-nano",
-        "gpt-5.4-mini",
-        "gpt-5.4",
-        "gpt-5.4-pro",
-        "gpt-5.5",
-        "gpt-5.5-pro",
-        "gpt-5.6-luna",
-        "gpt-5.6-terra",
-        "gpt-5.6-sol",
-        "gpt-6-luna",
-        "gpt-6-sol",
-        "gpt-6.1-sol",
-        "gpt-6-astra",
-    ]
-    return [by_id[model_id] for model_id in ordered_ids if model_id in by_id]
+    if GROK_MODELS_ENABLED:
+        models = models + list(_GROK_MODELS)
+    if LMSTUDIO_ENABLED:
+        models = models + [("LM Studio", LMSTUDIO_MODEL_ID)]
+    return models
 
 
 AVAILABLE_MODELS: List[Tuple[str, str]] = _build_available_models()
@@ -110,6 +129,78 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.lower() in ("1", "true", "yes", "on")
 
 
+def _load_provider_keys() -> Dict[str, str]:
+    """Read ai_provider_keys.txt. Blank lines and comments are ignored."""
+    if not PROVIDER_KEYS_FILE_ENABLED:
+        return {}
+    path = os.path.join(os.path.dirname(__file__), PROVIDER_KEYS_FILE)
+    if not os.path.exists(path):
+        return {}
+    found: Dict[str, str] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                name, value = (part.strip() for part in stripped.split("=", 1))
+                if name and value:
+                    found[name.lower()] = value
+    except OSError as exc:
+        print(f"Error reading {PROVIDER_KEYS_FILE}: {exc}")
+    if "xai" in found and "grok" not in found:
+        found["grok"] = found["xai"]
+    return found
+
+
+def is_grok_model(model: str) -> bool:
+    """Grok is served by the xAI API, not the OpenAI key."""
+    return (model or "").lower().startswith("grok-")
+
+
+def is_lmstudio_model(model: str) -> bool:
+    """LM Studio is the local server. The menu id is not the loaded model name."""
+    return LMSTUDIO_ENABLED and (model or "").lower() == LMSTUDIO_MODEL_ID
+
+
+def uses_chat_completions(model: str) -> bool:
+    """Grok and LM Studio do not speak the OpenAI Responses API."""
+    return is_grok_model(model) or is_lmstudio_model(model)
+
+
+def provider_label(model: str) -> str:
+    """Name shown while a request for this model is in flight."""
+    if is_lmstudio_model(model):
+        return "LM Studio"
+    return "Grok" if is_grok_model(model) else "OpenAI"
+
+
+def pick_loaded_lmstudio_model(models: list) -> Optional[str]:
+    """Choose a loaded chat model from LM Studio /api/v0/models."""
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        if item.get("state") != "loaded":
+            continue
+        if item.get("type") == "embeddings":
+            continue
+        model_id = item.get("id")
+        if model_id:
+            return str(model_id)
+    return None
+
+
+def pick_listed_lmstudio_model(models: list) -> Optional[str]:
+    """First id from the OpenAI-compatible /v1/models list."""
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("id")
+        if model_id:
+            return str(model_id)
+    return None
+
+
 def is_reasoning_model(model: str) -> bool:
     """GPT-5+ and GPT-6 reasoning models do not support temperature."""
     normalized = model.lower()
@@ -118,6 +209,21 @@ def is_reasoning_model(model: str) -> bool:
     if not normalized.startswith("gpt-5"):
         return False
     return "chat" not in normalized
+
+
+def supports_reasoning_effort(model: str) -> bool:
+    """Models that accept reasoning_effort (OpenAI GPT-5/6 reasoning and Grok)."""
+    return is_reasoning_model(model) or is_grok_model(model)
+
+
+def effective_reasoning_effort(model: str, effort: str) -> str:
+    """Return the effort level to send for a model (Grok is capped at high)."""
+    normalized = normalize_reasoning_effort(effort)
+    if is_grok_model(model):
+        cap_idx = REASONING_EFFORT_LEVELS.index(GROK_MAX_REASONING_EFFORT)
+        if REASONING_EFFORT_LEVELS.index(normalized) > cap_idx:
+            return GROK_MAX_REASONING_EFFORT
+    return normalized
 
 
 def normalize_reasoning_effort(value: str) -> str:
@@ -244,7 +350,7 @@ def resolve_startup_model() -> str:
         return env_model
 
     persisted = load_persisted_model()
-    if persisted:
+    if persisted and persisted in LABEL_BY_MODEL_ID:
         return persisted
 
     return DEFAULT_MODEL
@@ -291,10 +397,20 @@ class OpenAIConfig:
         "gpt-6-sol": {"input": 2.00, "output": 10.00},
         "gpt-6.1-sol": {"input": 2.00, "output": 10.00},
         "gpt-6-astra": {"input": 10.00, "output": 50.00},
+        "grok-4.3": {"input": 1.25, "output": 2.50},
+        "grok-4.7": {"input": 2.00, "output": 6.00},
+        "lmstudio": {"input": 0.0, "output": 0.0},
     }
 
     def __init__(self):
-        self.api_key = self._get_api_key()
+        self._provider_keys = _load_provider_keys()
+        self.api_key = self._provider_key("openai", "OPENAI_API_KEY", "openai_key.txt")
+        self.xai_api_key = self._provider_key("grok", "XAI_API_KEY", "xai_key.txt")
+        self.lmstudio_api_key = self._provider_key("lmstudio", "LMSTUDIO_API_KEY", "lmstudio_key.txt")
+        # Optional xAI management key (different from the API key) for balance reads.
+        self.xai_management_key = self._provider_key(
+            "xai_management", "XAI_MANAGEMENT_KEY", "xai_management_key.txt"
+        )
 
         self.model = resolve_startup_model()
         self.max_tokens = int(os.getenv("OPENAI_MAX_TOKENS", "1000"))
@@ -305,8 +421,8 @@ class OpenAIConfig:
         self.use_responses_api = _env_bool("USE_RESPONSES_API", True)
         self.stream_responses = _env_bool("OPENAI_STREAM", True)
 
-        self.max_requests_per_minute = int(os.getenv("OPENAI_MAX_REQUESTS_PER_MINUTE", "20"))
-        self.max_tokens_per_minute = int(os.getenv("OPENAI_MAX_TOKENS_PER_MINUTE", "40000"))
+        self.max_requests_per_minute = int(os.getenv("OPENAI_MAX_REQUESTS_PER_MINUTE", "60"))
+        self.max_tokens_per_minute = int(os.getenv("OPENAI_MAX_TOKENS_PER_MINUTE", "120000"))
 
         self.cache_responses = _env_bool("OPENAI_CACHE_RESPONSES", True)
         self.cache_expiration_hours = int(os.getenv("OPENAI_CACHE_HOURS", "24"))
@@ -314,28 +430,47 @@ class OpenAIConfig:
         self.use_fallback_on_error = _env_bool("OPENAI_USE_FALLBACK_ON_ERROR", True)
         self.fallback_to_template = _env_bool("OPENAI_FALLBACK_TO_TEMPLATE", True)
 
-        self.system_instructions = (
-            "You are a technical expert providing detailed analysis and recommendations "
-            "for software development, system administration, and troubleshooting."
-        )
+        if DIRECT_ANSWERS:
+            self.system_instructions = (
+                "You are a direct assistant. Answer what was asked in plain language. "
+                "Do not lecture, moralize, or add a speech they did not ask for. "
+                "Do not refuse homework or study questions."
+            )
+        else:
+            self.system_instructions = (
+                "You are a technical expert providing detailed analysis and recommendations "
+                "for software development, system administration, and troubleshooting."
+            )
+        self.direct_answers = DIRECT_ANSWERS
 
-    def _get_api_key(self) -> Optional[str]:
-        api_key = os.getenv("OPENAI_API_KEY")
-        if api_key:
-            return api_key
+    def _provider_key(self, provider: str, env_name: str, legacy_file: str) -> Optional[str]:
+        if PROVIDER_KEYS_FILE_ENABLED:
+            value = self._provider_keys.get(provider)
+            if value:
+                return value
+        return self._get_named_key(env_name, legacy_file)
 
-        config_file = os.path.join(os.path.dirname(__file__), "openai_key.txt")
+    def _get_named_key(self, env_name: str, filename: str) -> Optional[str]:
+        api_key = os.getenv(env_name)
+        if api_key and api_key.strip():
+            return api_key.strip()
+
+        config_file = os.path.join(os.path.dirname(__file__), filename)
         if os.path.exists(config_file):
             try:
-                with open(config_file, "r", encoding="utf-8") as f:
-                    return f.read().strip()
-            except OSError as e:
-                print(f"Error reading OpenAI key from config file: {e}")
+                with open(config_file, "r", encoding="utf-8") as handle:
+                    value = handle.read().strip()
+                    return value or None
+            except OSError as exc:
+                print(f"Error reading {filename}: {exc}")
 
         return None
 
     def is_configured(self) -> bool:
         return self.api_key is not None and len(self.api_key.strip()) > 0
+
+    def xai_is_configured(self) -> bool:
+        return self.xai_api_key is not None and len(self.xai_api_key.strip()) > 0
 
     def get_model(self) -> str:
         return self.model
@@ -349,14 +484,20 @@ class OpenAIConfig:
     def get_reasoning_effort(self) -> str:
         return self.reasoning_effort
 
+    def get_effective_reasoning_effort(self) -> str:
+        return effective_reasoning_effort(self.model, self.reasoning_effort)
+
     def set_reasoning_effort(self, effort: str) -> None:
         self.reasoning_effort = normalize_reasoning_effort(effort)
 
     def get_reasoning_effort_label(self) -> str:
-        return reasoning_effort_label(self.reasoning_effort)
+        return reasoning_effort_label(self.get_effective_reasoning_effort())
 
     def is_current_model_reasoning(self) -> bool:
         return is_reasoning_model(self.model)
+
+    def current_model_supports_effort(self) -> bool:
+        return supports_reasoning_effort(self.model)
 
     def get_model_pricing(self) -> dict:
         return self.MODEL_PRICING.get(
