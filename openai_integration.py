@@ -220,7 +220,8 @@ class OpenAIAnalyzer:
 
     def _get_cache_key(self, prompt: str, context: str) -> str:
         model_name = self._request_model_id()
-        content = f"{model_name}:{prompt}:{context}"
+        effort = openai_config.get_effective_reasoning_effort()
+        content = f"{model_name}:{effort}:{prompt}:{context}"
         return hashlib.md5(content.encode()).hexdigest()
 
     def _build_responses_kwargs(
@@ -296,7 +297,7 @@ class OpenAIAnalyzer:
         if is_lmstudio_model(openai_config.model):
             kwargs["temperature"] = openai_config.temperature
         elif is_grok_model(openai_config.model):
-            kwargs["reasoning_effort"] = openai_config.reasoning_effort or "low"
+            kwargs["reasoning_effort"] = openai_config.get_effective_reasoning_effort()
         elif openai_config.is_current_model_reasoning():
             kwargs["reasoning_effort"] = openai_config.reasoning_effort
             kwargs["verbosity"] = openai_config.text_verbosity
@@ -746,7 +747,7 @@ class OpenAIAnalyzer:
             print(f"{name} API error: {e}")
             if "temperature" in error_text and openai_config.is_current_model_reasoning():
                 print(
-                    "Hint: GPT-5 reasoning models do not support temperature; "
+                    "Hint: GPT-5/GPT-6 reasoning models do not support temperature; "
                     "use OPENAI_REASONING_EFFORT and OPENAI_TEXT_VERBOSITY instead."
                 )
             if (

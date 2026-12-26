@@ -206,9 +206,9 @@ cp conf/corrections.conf.example conf/corrections.conf
 cp conf/tech_keywords.conf.example conf/tech_keywords.conf
 ```
 
-The same pattern covers topic explanations, question patterns, question type patterns, and `openai_model`. Delete the `conf/*.conf` file to fall back to the example.
+The same pattern covers topic explanations, question patterns, question type patterns, `openai_model`, and `ui`. Delete the `conf/*.conf` file to fall back to the example.
 
-Assist choices are stored in `conf/assist_mode.conf`.
+Assist choices are stored in `conf/assist_mode.conf`. Use Hide Toolbar / Show Toolbar on the control strip to collapse or expand the full toolbar and free vertical space (saved in `conf/ui.conf`).
 
 ## Environment
 
@@ -220,8 +220,8 @@ Assist choices are stored in `conf/assist_mode.conf`.
 | `USE_RESPONSES_API` | `true` | Responses API for GPT. `false` uses Chat Completions. Grok and LM Studio always use Chat Completions. |
 | `LMSTUDIO_BASE_URL` | `http://127.0.0.1:1234/v1` | LM Studio local server. |
 | `OPENAI_STREAM` | `true` | Stream GPT replies into the pane |
-| `OPENAI_REASONING_EFFORT` | `low` | Effort for GPT-5 and for Grok |
-| `OPENAI_TEXT_VERBOSITY` | `medium` | Verbosity for GPT-5 reasoning models |
+| `OPENAI_REASONING_EFFORT` | `low` | Effort for GPT-5/GPT-6 and Grok (Grok capped at `high`; also adjustable via toolbar Effort slider) |
+| `OPENAI_TEXT_VERBOSITY` | `medium` | Verbosity for GPT-5/GPT-6 reasoning models |
 | `STT_PREFER_GOOGLE` | `false` | Google Speech even when CUDA is available |
 | `STT_PREFER_WHISPER` | `false` | Whisper even without CUDA |
 | `WHISPER_MODEL` | auto | `base` on CPU, `small` on GPU |
@@ -248,6 +248,9 @@ More detail: [OPENAI_SETUP.md](OPENAI_SETUP.md), [OFFLINE_SETUP.md](OFFLINE_SETU
 | `LIVE_SCROLL_DEFAULT` | `main.py` | The view starts parked. |
 | `DIRECT_ANSWERS` | `openai_config.py` | The long technical-expert prompt is back. |
 | `GROK_MODELS_ENABLED` | `openai_config.py` | Grok is gone from the menu. |
+| `INCLUDE_LATEST_PREMIUM_MODELS` | `openai_config.py` | GPT-5.6 / GPT-6 / Pro tiers are hidden from the menu. |
+| `SHOW_EFFORT_SLIDER` | `openai_config.py` | Effort slider is hidden from the toolbar. |
+| `TOOLBAR_COLLAPSE_ENABLED` | `ui_prefs.py` | Hide Toolbar / Show Toolbar toggle is disabled. |
 | `LMSTUDIO_ENABLED` | `openai_config.py` | LM Studio is gone from the menu. |
 | `PROVIDER_KEYS_FILE_ENABLED` | `openai_config.py` | `ai_provider_keys.txt` is ignored. |
 | `MEMORY_ENABLED` | `memory_store.py` | Memory is not read or written. The file stays. |
